@@ -1060,9 +1060,7 @@ fn sketch_inspect_reports_ordered_trimmed_profile_pieces() {
         for i in 0..pcs.len() {
             let end = &pcs[i]["end"];
             let next_start = &pcs[(i + 1) % pcs.len()]["start"];
-            let dx = end[0].as_f64().unwrap() - next_start[0].as_f64().unwrap();
-            let dy = end[1].as_f64().unwrap() - next_start[1].as_f64().unwrap();
-            assert!((dx * dx + dy * dy).sqrt() < 1e-4, "open loop in {profile}");
+            assert_eq!(end, next_start, "open loop in {profile}");
         }
     }
     // Circle hole inside a rectangle populates hole_pieces in CW order.

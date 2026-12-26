@@ -1354,11 +1354,11 @@ const JUNCTION_TOL: f64 = 2.0 * SAMPLE_TOL;
 /// own circle, which would leave the joint open. Two exact runs have no plain end to move.
 fn project_junction(a: &Run, b: &Run, p: Vec2) -> Option<(Vec2, f64, f64)> {
     let (seg, t, within) = match (a, b) {
-        (Run::Exact { seg, t0, t1, .. }, Run::Plain(plain)) if plain.first().is_some_and(|s| matches!(s, Seg2::Line { .. })) => {
+        (Run::Exact { seg, t0, t1, .. }, Run::Plain(plain)) if plain.first().is_some_and(|(s, _)| matches!(s, Seg2::Line { .. })) => {
             let t = local_param(seg, p, *t1);
             (seg, t, t > *t0 && t <= 1.0)
         }
-        (Run::Plain(plain), Run::Exact { seg, t0, t1, .. }) if plain.last().is_some_and(|s| matches!(s, Seg2::Line { .. })) => {
+        (Run::Plain(plain), Run::Exact { seg, t0, t1, .. }) if plain.last().is_some_and(|(s, _)| matches!(s, Seg2::Line { .. })) => {
             let t = local_param(seg, p, *t0);
             (seg, t, t >= 0.0 && t < *t1)
         }
@@ -7135,7 +7135,8 @@ mod tests {
         assert_eq!(pieces.len(), 2);
         assert_piece_loop_closed(&pieces);
         let sp = pieces.iter().find(|pc| pc.curve == "sp").unwrap();
-        assert!(sp.params[0] > 0.05 && sp.params[1] < 0.95 && sp.params[0] < sp.params[1], "{sp:?}");
+        // The profile above y = 4 walks the spline right-to-left (CCW), so parameters decrease.
+        assert!(sp.params[0] > sp.params[1] && sp.params[0] < 0.95 && sp.params[1] > 0.05, "{sp:?}");
         assert!((sp.start.y - 4.0).abs() < 1e-4 && (sp.end.y - 4.0).abs() < 1e-4, "{sp:?}");
 
         let mut sk_arc = Sketch::new();
