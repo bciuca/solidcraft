@@ -1453,8 +1453,10 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
 
 /// Sketch curve ids of the active sketch picked in input `i`, expanding picked profiles (such as
 /// text letters) to their outer curves and expanding any selected text curve to all curves of its
-/// text link so Group Properties never drops counter loops.
-fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
+/// text link so Group Properties never drops counter loops. When editing an existing group
+/// (`shown` is `Some`), a pattern whose members were partially removed from `shown` is not
+/// re-expanded so Group Properties passes the removal to the engine (which releases that pattern).
+fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize, shown: Option<&std::collections::HashSet<&str>>) -> Vec<String> {
     let session = &app.session;
     let mut out = Vec::new();
     for x in items(inputs, i) {
@@ -1484,10 +1486,9 @@ fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String>
     if let Some(sid) = session.active_sketch
         && let Ok(sk) = session.doc.sketch(sid)
     {
-        loop {
-            let before = out.len();
+        let expand_texts = |out: &mut Vec<String>| {
             let mut links: Vec<String> = Vec::new();
-            for id in &out {
+            for id in out.iter() {
                 if let Some(ci) = sk.curve_index(id)
                     && sk.is_text_curve(ci)
                     && let Some(link) = sk.curves[ci].link.as_ref()
@@ -1505,8 +1506,14 @@ fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String>
                     }
                 }
             }
+        };
+        expand_texts(&mut out);
+        let picked_before_patterns: std::collections::HashSet<String> = out.iter().cloned().collect();
+        loop {
+            let before = out.len();
             for pat in sk.patterns.iter().filter(|p| !p.patterns_groups()) {
-                if out.iter().any(|id| pat.owns_curve(id)) {
+                let removed_member = shown.is_some_and(|s| s.iter().any(|id| pat.owns_curve(id) && !picked_before_patterns.contains(*id)));
+                if !removed_member && out.iter().any(|id| pat.owns_curve(id)) {
                     for eid in pat.entities.iter().filter(|e| sk.curve_index(e).is_some()) {
                         if !out.contains(eid) {
                             out.push(eid.clone());
@@ -1521,6 +1528,7 @@ fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String>
                     }
                 }
             }
+            expand_texts(&mut out);
             if out.len() == before {
                 break;
             }
@@ -2017,12 +2025,12 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.pattern.rectangular", p)
         }
         Mod::Group { name, free, show, editing } => {
-            let curves = group_curve_ids(app, inputs, 0);
-            if curves.is_empty() {
-                return Err("Select the sketch curves of the group first".into());
-            }
             let scale = if *free { "free" } else { "fixed" };
             if !*editing {
+                let curves = group_curve_ids(app, inputs, 0, None);
+                if curves.is_empty() {
+                    return Err("Select the sketch curves of the group first".into());
+                }
                 let mut p = json!({"curves": curves, "scale": scale});
                 if !name.trim().is_empty() {
                     p["name"] = json!(name.trim());
@@ -2039,11 +2047,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 let live = group_members(app, group).ok_or("That group is no longer in the sketch")?;
                 // Changes against the members the dialog showed: a member added since stays.
                 let shown: Vec<String> = extra.get("members").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_else(|| live.clone());
-                let (live, shown_set, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (
-                    live.iter().map(String::as_str).collect(),
-                    shown.iter().map(String::as_str).collect(),
-                    curves.iter().map(String::as_str).collect(),
-                );
+                let shown_set: std::collections::HashSet<&str> = shown.iter().map(String::as_str).collect();
+                let curves = group_curve_ids(app, inputs, 0, Some(&shown_set));
+                if curves.is_empty() {
+                    return Err("Select the sketch curves of the group first".into());
+                }
+                let (live, picked): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) =
+                    (live.iter().map(String::as_str).collect(), curves.iter().map(String::as_str).collect());
                 let add: Vec<&String> = curves.iter().filter(|c| !shown_set.contains(c.as_str()) && !live.contains(c.as_str())).collect();
                 let remove: Vec<&String> = shown.iter().filter(|m| !picked.contains(m.as_str()) && live.contains(m.as_str())).collect();
                 ("sketch.group.properties", json!({"scale": scale, "name": name.trim(), "add": add, "remove": remove, "show_constraints": show}))

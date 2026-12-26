@@ -4606,6 +4606,21 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
         run(&mut ps, "parameters.change", json!({"changes": {"n": "4"}}));
         let pt_pos = at(&ps, "live_pt");
         assert!((pt_pos.x - 40.0).abs() < 1e-6 && pt_pos.y.abs() < 1e-6, "live point followed shared param n: {pt_pos:?}");
+
+        // Sharing a carried pattern's count parameter `k3d` with an active 3D wire point expression
+        // (`WireConstraintKind::Fix`) also gives `k3d` a free consumer in single & batch updates.
+        run(&mut ps, "parameters.add", json!({"name": "k3d", "expression": "2", "unit": ""}));
+        run(&mut ps, "sketch.circle.center", json!({"center": [0, 80], "radius": 3, "id": "c_cnt3d"}));
+        run(&mut ps, "sketch.pattern.rectangular", json!({"entities": ["c_cnt3d"], "count": "k3d", "spacing": 15}));
+        run(&mut ps, "sketch.group.make", json!({"curves": ["c_cnt3d"], "scale": "fixed", "name": "ParamCount3d"}));
+        let why_m = refused(&mut ps, "parameters.change", json!({"name": "k3d", "expression": "3"}));
+        assert!(why_m.contains("group ParamCount3d") && why_m.contains("Edit Group Contents"), "{why_m}");
+        run(&mut ps, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut ps, "sketch.point3d", json!({"point": ["k3d * 10 mm", "0", "5 mm"]}));
+        run(&mut ps, "parameters.change", json!({"name": "k3d", "expression": "3"}));
+        run(&mut ps, "parameters.change", json!({"changes": {"k3d": "4"}}));
+        let wire_at = sketch(&ps).wires.last().and_then(|w| w.fit.first().copied()).expect("3D wire point exists");
+        assert!((wire_at.x - 40.0).abs() < 1e-6 && (wire_at.z - 5.0).abs() < 1e-6, "3D point followed shared param k3d: {wire_at:?}");
     }
 
     // Move and rotate as one via `sketch.transform`.

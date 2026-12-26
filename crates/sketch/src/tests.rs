@@ -7049,6 +7049,89 @@ fn group_patterns_and_patterned_groups_round_trip_and_reject_hostile_data() {
             assert!(err.to_string().contains("cyclic"), "expected cyclic error, got: {err}");
         }
     }
+
+    // `follow_pattern_seeds` places each pattern's copied group members before downstream
+    // patterns read them (e.g. a later circular pattern centered on a copied group member point).
+    let mut seq = Sketch::new();
+    let p0 = seq.add_point(v(0.0, 0.0), None).unwrap();
+    let p1 = seq.add_point(v(10.0, 0.0), None).unwrap();
+    let l1 = seq.add_line_pts(p0, p1, Some("s1")).unwrap();
+    let l1_id = seq.curves[l1].id.clone();
+    let g_made = seq.make_group(std::slice::from_ref(&l1_id), GroupScale::Fixed, None, None).unwrap();
+    let g_id = g_made.group.clone();
+    let rect_kind = SketchPatternKind::Rectangular {
+        dir: Vec2::X,
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 20.0,
+        count2: 1,
+        spacing2: 20.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::default(),
+        row2: Box::default(),
+    };
+    seq.patterns.push(SketchPattern {
+        id: "pat_g".into(),
+        entities: vec![l1_id],
+        kind: rect_kind.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: vec![g_id.clone()],
+    });
+    seq.update_pattern(0, rect_kind).unwrap();
+    let copy_group_id = seq.patterns[0].instances[0].groups[0].1.clone();
+    let copy_curve_id = seq.groups.iter().find(|b| b.id == copy_group_id).unwrap().curves[0].clone();
+    let copy_end_idx = seq.curves[seq.curve_index(&copy_curve_id).unwrap()].kind.ends().unwrap().1;
+    let copy_end_id = seq.points[copy_end_idx].id.clone();
+    assert!((seq.points[copy_end_idx].pos.x - 30.0).abs() < 1e-6);
+    let sat_pt = seq.add_point(v(50.0, 0.0), Some("sat")).unwrap();
+    let sat_id = seq.points[sat_pt].id.clone();
+    let circ_kind = SketchPatternKind::Circular { center: copy_end_id, count: 2, angle: 180.0, alignment: PatternAlignment::Right, reversed: false };
+    seq.patterns.push(SketchPattern {
+        id: "pat_c".into(),
+        entities: vec![sat_id],
+        kind: circ_kind.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: Vec::new(),
+    });
+    seq.update_pattern(1, circ_kind).unwrap();
+    let sat_copy_id = seq.patterns[1].instances[0].points[0].1.clone();
+    // Move seed group's axis by (+10, 0): copy member moves from (30, 0) to (40, 0), so rotating
+    // (50, 0) by 180° around (40, 0) must land `sat_copy` at (30, 0) in a single follow pass.
+    let axis_id = seq.groups.iter().find(|b| b.id == g_id).unwrap().axis.clone();
+    let (ao, ax) = seq.curves[seq.curve_index(&axis_id).unwrap()].kind.ends().unwrap();
+    seq.points[ao].pos += v(10.0, 0.0);
+    seq.points[ax].pos += v(10.0, 0.0);
+    seq.follow_pattern_seeds();
+    let copy_end_pos = seq.points[copy_end_idx].pos;
+    let sat_copy_pos = seq.points[seq.point_index(&sat_copy_id).unwrap()].pos;
+    assert!((copy_end_pos.x - 40.0).abs() < 1e-6 && copy_end_pos.y.abs() < 1e-6, "copy member moved: {copy_end_pos:?}");
+    assert!(
+        (sat_copy_pos.x - 30.0).abs() < 1e-6 && sat_copy_pos.y.abs() < 1e-6,
+        "downstream circular copy must read updated copy-group member center: {sat_copy_pos:?}"
+    );
+    // Reverse storage order (consumer `pat_c` before producer `pat_g` in `seq.patterns`):
+    // moving the seed group by (+10, 0) again puts the copy member at (50, 0) and rotating
+    // (50, 0) by 180° around (50, 0) must land `sat_copy` at (50, 0) in a single follow pass.
+    seq.patterns.swap(0, 1);
+    seq.points[ao].pos += v(10.0, 0.0);
+    seq.points[ax].pos += v(10.0, 0.0);
+    seq.follow_pattern_seeds();
+    let copy_end_pos = seq.points[copy_end_idx].pos;
+    let sat_copy_pos = seq.points[seq.point_index(&sat_copy_id).unwrap()].pos;
+    assert!((copy_end_pos.x - 50.0).abs() < 1e-6 && copy_end_pos.y.abs() < 1e-6, "copy member moved: {copy_end_pos:?}");
+    assert!(
+        (sat_copy_pos.x - 50.0).abs() < 1e-6 && sat_copy_pos.y.abs() < 1e-6,
+        "reverse-order consumer must still read updated copy-group member center: {sat_copy_pos:?}"
+    );
 }
 
 /// An outline that folds back on itself for a few micrometres (an imported SVG's coast, #22630):

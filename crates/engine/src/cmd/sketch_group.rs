@@ -308,8 +308,25 @@ pub(crate) fn close_open_groups(doc: &mut solidcraft_doc::Document) {
 
 /// Close the open group of the sketch being edited, as leaving the sketch does. When the open
 /// group is a seed of a sketch pattern, propagate any close/copy-sync error so Finish Sketch
-/// leaves the sketch open for retry instead of silently dropping the seed group.
+/// (and Finish with AutoConstrain) leaves the sketch open for retry instead of silently dropping
+/// the seed group.
 pub(crate) fn close_on_leaving_checked(s: &mut Session, cmd: &str) -> Result<()> {
+    if s.sheet_sketching() {
+        let entry = super::sketch_store::sheet_target(s, &Value::Null, cmd)?;
+        let Some((gid, label)) = s.drawing(cmd).ok().and_then(|d| d.sheet_sketch(entry.sketch)).and_then(|r| {
+            let open = r.sketch.open_group_now()?;
+            (!r.sketch.patterns_of_seed_group(&open.id).is_empty()).then(|| (open.id.clone(), open.label().to_string()))
+        }) else {
+            return Ok(());
+        };
+        return s.edit_drawing(cmd, |drawing| {
+            let Some(record) = drawing.sketches.iter_mut().find(|r| r.id == entry.sketch) else { return Ok(()) };
+            let mut sk = record.sketch.clone();
+            sk.close_group(&gid).map_err(|e| bad(cmd, format!("cannot close group {label}: {e}")))?;
+            std::sync::Arc::make_mut(record).sketch = sk;
+            Ok(())
+        });
+    }
     let Some(id) = super::sketch_store::active(s) else { return Ok(()) };
     let Ok(current) = super::sketch_store::read(&s.doc, id) else { return Ok(()) };
     let Some(open) = current.open_group_now() else { return Ok(()) };
@@ -493,8 +510,9 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
                     }
                 }
             }
-            // Active, unheld sketch point expressions, live text expressions, and equation curves
-            // also read parameters directly (outside `doc.all_param_exprs()`).
+            // Active, unheld sketch point expressions, live text expressions, equation curves,
+            // and 3D wire dimensions/coordinates also read parameters directly (outside
+            // `doc.all_param_exprs()`).
             if !free {
                 let held_pts: std::collections::HashSet<&str> =
                     sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.points.iter().map(|(pid, _)| pid.as_str())).collect();
@@ -514,18 +532,23 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
                     live_words || live_pose
                 });
                 let free_eq = sk.equations.iter().any(|eq| eq.list().into_iter().any(|(_, e)| names_param(e)));
-                if free_point || free_text || free_eq {
+                let free_wire = sk.wire_constraints.iter().any(|c| c.param.as_deref() == Some(*name))
+                    || sk.wire_point_exprs().into_iter().any(|(_, e)| names_param(e));
+                if free_point || free_text || free_eq || free_wire {
                     free = true;
                 }
             }
         }
-        // A sheet dimension keeps its own expression, which can name the parameter.
+        // A sheet dimension or feature placement expression keeps its own expression, which can
+        // name the parameter.
         let on_a_sheet = doc
             .drawings
             .iter()
             .flat_map(|d| &d.sketches)
             .any(|r| r.sketch.constraints.iter().any(|c| c.param.as_deref().is_some_and(names_param) && !r.sketch.is_held(&c.id)));
-        let named_elsewhere = on_a_sheet || doc.all_param_exprs().into_iter().any(|(other, e, _)| other != *name && names_param(&e));
+        let feature_placement = doc.features.iter().any(|f| f.kind.placement_exprs().into_iter().any(names_param));
+        let named_elsewhere =
+            on_a_sheet || feature_placement || doc.all_param_exprs().into_iter().any(|(other, e, _)| other != *name && names_param(&e));
         if let (Some((id, group)), false, false) = (held, free, named_elsewhere) {
             return Err(bad(
                 cmd,

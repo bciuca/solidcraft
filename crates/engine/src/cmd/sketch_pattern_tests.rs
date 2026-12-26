@@ -1748,7 +1748,7 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     let seed_pos = moved_sk.points[moved_sk.point_index(&seed_s3_a_id).unwrap()].pos;
     let copy_pos = moved_sk.points[moved_sk.point_index(&copy_s3_a_id).unwrap()].pos;
     assert!(
-        copy_pos.dist(seed_pos + Vec2::new(30.0, 0.0)) < 1e-5,
+        (copy_pos.x - (seed_pos.x + 30.0)).abs() < 1e-5 && (copy_pos.y - seed_pos.y).abs() < 1e-5,
         "plain sibling copy must keep following seed: seed={seed_pos:?} copy={copy_pos:?}"
     );
 
@@ -1813,4 +1813,117 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     let rep = solidcraft_sketch::solve(&mut rec_sk);
     assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
     assert!(rep.redundant.is_empty(), "recovered sketch must solve with zero redundancy: {rep:?}");
+
+    // Tampered stale pattern naming an unrelated constraint in `instances[0].constraints` must
+    // be rejected instead of deleting the unrelated constraint during load repair.
+    let mut tampered_stale = downgraded;
+    let unrelated_cid = tampered_stale["features"][0]["sketch"]["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| !matches!(c["type"].as_str(), Some("pattern_point" | "pattern_radius")))
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .expect("expected an unrelated constraint in sketch");
+    tampered_stale["features"][0]["sketch"]["patterns"][0]["instances"][0]["constraints"].as_array_mut().unwrap().push(json!(unrelated_cid));
+    assert!(
+        solidcraft_doc::format::read(&tampered_stale.to_string()).is_err(),
+        "stale pattern naming an unrelated or missing instance constraint must be rejected"
+    );
+
+    // Older-build recovery: if an older build opened a group carrying a pattern and saved before
+    // closing it (restoring the opaque `patterns` field on the open group), reopening clears the
+    // stale carried records with a load warning and re-closes the group cleanly; malformed carried
+    // metadata on an open group is still rejected.
+    let mut carry_s = new_sketch();
+    run(&mut carry_s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["cl1"]}));
+    run(&mut carry_s, "sketch.pattern.rectangular", json!({"entities": ["cl1"], "count": 2, "spacing": 20}));
+    run(&mut carry_s, "sketch.group.make", json!({"curves": ["cl1"], "scale": "fixed"}));
+    let mut open_carry: Value = serde_json::from_str(&carry_s.doc.to_json()).unwrap();
+    open_carry["features"][0]["sketch"]["groups"][0]["open"] = json!({"driving": [], "outside": [], "points": [], "own": []});
+    let reopened_open = solidcraft_doc::format::read(&open_carry.to_string()).expect("older-build open carrying group must recover cleanly");
+    assert!(
+        reopened_open.load_warnings.iter().any(|w| w.contains("cleared stale carried patterns from open group")),
+        "expected load warning for open group with carried patterns: {:?}",
+        reopened_open.load_warnings
+    );
+    let rec_open_sk = reopened_open.sketch(1).unwrap();
+    assert!(!rec_open_sk.groups[0].is_open(), "reopened group closes on load");
+    assert_eq!(rec_open_sk.groups[0].patterns.len(), 1, "intact carried pattern is recaptured on close");
+    rec_open_sk.validate_groups().unwrap();
+    rec_open_sk.validate_patterns().unwrap();
+    let mut hostile_open = open_carry;
+    hostile_open["features"][0]["sketch"]["groups"][0]["patterns"][0]["offsets"] = json!([5.0]);
+    assert!(solidcraft_doc::format::read(&hostile_open.to_string()).is_err(), "malformed carried pattern on open group must still be rejected");
+
+    // Parameter-driven PatternSpacing updates are consistently deferred while a pattern's seed
+    // group is open (matching expression-driven pattern inputs) and apply once the seed closes.
+    let mut open_sp = new_sketch();
+    run(&mut open_sp, "parameters.add", json!({"name": "gap", "expression": "30 mm"}));
+    run(&mut open_sp, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["sp1"]}));
+    let sp_gid = run(&mut open_sp, "sketch.group.make", json!({"curves": ["sp1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let sp_pat = run(&mut open_sp, "sketch.pattern.rectangular", json!({"entities": [&sp_gid], "count": 2, "spacing": "gap"}));
+    let sp_copy = ids(&sp_pat["groups"])[0].clone();
+    run(&mut open_sp, "sketch.group.open", json!({"group": &sp_gid}));
+    run(&mut open_sp, "parameters.change", json!({"name": "gap", "expression": "45 mm"}));
+    assert!(sketch(&open_sp).open_group_now().is_some(), "seed group remains open while spacing change is deferred");
+    run(&mut open_sp, "sketch.group.close", json!({}));
+    {
+        let sk = sketch(&open_sp);
+        let so = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == sp_gid).unwrap().axis)).unwrap()).unwrap();
+        let co = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == sp_copy).unwrap().axis)).unwrap()).unwrap();
+        assert!((co.x - so.x - 45.0).abs() < 1e-4, "deferred spacing applies on close: seed={so:?} copy={co:?}");
+    }
+
+    // Reducing pattern B's count when earlier pattern A (lower index in `sk.patterns`) uses a
+    // retired copy group of B prunes A and shifts B's index down: the command must resolve B by id.
+    let mut chain = new_sketch();
+    run(&mut chain, "sketch.line", json!({"points": [[0, 50], [10, 50]], "ids": ["tmp"]}));
+    let pat_a = run(&mut chain, "sketch.pattern.rectangular", json!({"entities": ["tmp"], "count": 2, "spacing": 20}))["pattern"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut chain, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["seed_b"]}));
+    let gb = run(&mut chain, "sketch.group.make", json!({"curves": ["seed_b"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let pat_b_res = run(&mut chain, "sketch.pattern.rectangular", json!({"entities": [&gb], "count": 3, "spacing": 30}));
+    let pat_b = pat_b_res["pattern"].as_str().unwrap().to_string();
+    let copy_b2 = ids(&pat_b_res["groups"])[1].clone();
+    // Re-seed earlier pattern A (index 0) onto B's second copy group (B is at index 1).
+    run(&mut chain, "sketch.pattern.rectangular", json!({"pattern": &pat_a, "entities": [&copy_b2], "count": 2, "spacing": 20, "dir": [0, 1]}));
+    assert_eq!(sketch(&chain).patterns[0].id, pat_a);
+    assert_eq!(sketch(&chain).patterns[1].id, pat_b);
+    let shrunk = run(&mut chain, "sketch.pattern.rectangular", json!({"pattern": &pat_b, "count": 2}));
+    assert_eq!(shrunk["pattern"].as_str(), Some(pat_b.as_str()));
+    assert_eq!(sketch(&chain).patterns.len(), 1, "earlier dependent pattern A pruned cleanly");
+    assert_eq!(sketch(&chain).patterns[0].id, pat_b);
+    check_relations(&chain);
+
+    // `sketch.finish_auto_constrain` on an open patterned seed whose edit cannot propagate to
+    // copies must fail atomically and leave the sketch & seed group open for retry rather than
+    // dropping the seed group and stranding old copies.
+    let mut auto_fail = new_sketch();
+    run(&mut auto_fail, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["af1"]}));
+    let af_g = run(&mut auto_fail, "sketch.group.make", json!({"curves": ["af1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut auto_fail, "sketch.pattern.rectangular", json!({"entities": [&af_g], "count": 2, "spacing": 950_000_000.0}));
+    run(&mut auto_fail, "sketch.group.open", json!({"group": &af_g}));
+    run(&mut auto_fail, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["af_far"]}));
+    let before_auto_fail = auto_fail.doc.to_json();
+    let err_msg = auto_fail.execute("sketch.finish_auto_constrain", &json!({})).unwrap_err().to_string();
+    assert!(err_msg.contains("cannot close group"), "expected checked close failure: {err_msg}");
+    assert_eq!(
+        auto_fail.doc.to_json(),
+        before_auto_fail,
+        "failed Finish with AutoConstrain must roll back any added auto-constraints and parameters"
+    );
+    assert!(auto_fail.active_sketch.is_some(), "sketch stays open for retry after failed Finish with AutoConstrain");
+    let af_sk = sketch(&auto_fail);
+    assert!(af_sk.open_group_now().is_some(), "open patterned seed group stays intact for retry");
+    assert_eq!(af_sk.groups.len(), 2, "seed and copy group both survive failed Finish with AutoConstrain");
+    assert_eq!(af_sk.patterns.len(), 1, "pattern relationship stays intact for retry");
+    run(&mut auto_fail, "sketch.delete", json!({"entities": ["af_far"]}));
+    run(&mut auto_fail, "sketch.finish_auto_constrain", json!({}));
+    assert!(auto_fail.active_sketch.is_none(), "retry succeeds after removing out-of-range curve");
+    let done_sk = auto_fail.doc.sketch(1).unwrap();
+    assert!(done_sk.open_group_now().is_none());
+    assert_eq!(done_sk.groups.len(), 2);
+    assert_eq!(done_sk.patterns.len(), 1);
 }

@@ -3226,3 +3226,54 @@ fn patterned_group_expands_in_pattern_dialog_and_disables_copy_group_edits() {
         }
     }
 }
+
+/// Group Properties on a group carrying a sketch pattern must honor removing one member of that
+/// pattern (rather than re-expanding the remaining pattern member and dropping the removal), while
+/// still expanding a newly added member of an external pattern to the whole external pattern.
+#[test]
+fn group_properties_preserves_carried_pattern_removals_while_expanding_added_patterns() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"GroupPropsPatternRemoval"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["p1"]})).unwrap();
+    let pat1 = h.app.run("sketch.pattern.rectangular", json!({"entities":["p1"],"count":2,"spacing":20})).unwrap();
+    let p1_copy = pat1["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[0,20],[10,20]],"ids":["plain"]})).unwrap();
+    // Second external pattern (not in the group yet).
+    h.app.run("sketch.line", json!({"points":[[0,40],[10,40]],"ids":["q1"]})).unwrap();
+    let pat2 = h.app.run("sketch.pattern.rectangular", json!({"entities":["q1"],"count":2,"spacing":20})).unwrap();
+    let q1_copy = pat2["curves"][0].as_str().unwrap().to_string();
+
+    let made = h.app.run("sketch.group.make", json!({"curves":["p1",&p1_copy,"plain"],"name":"Carrier"})).unwrap();
+    let group = made["group"].as_str().unwrap().to_string();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "plain".into(), sketch: None }];
+    h.settle();
+
+    // Open Group Properties for Carrier.
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let edit = menu.iter().find(|item| item.id == "ui.groupProperties").unwrap();
+    crate::context_menu::run_item(&mut h.app, edit, egui::pos2(0.0, 0.0));
+    let d = h.app.dialog.as_mut().expect("Group Properties dialog opened");
+    // Remove `p1_copy` (keeping `p1` and `plain`) AND add only `q1_copy` from the external pattern.
+    d.inputs[0].items.retain(|sel| !matches!(sel, Sel::SketchCurve { id, .. } if id == &p1_copy));
+    d.inputs[0].items.push(Sel::SketchCurve { id: q1_copy.clone(), sketch: None });
+    let d = h.app.dialog.clone().unwrap();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].0, "sketch.group.properties");
+    let remove: Vec<&str> = cmds[0].1["remove"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let mut add: Vec<&str> = cmds[0].1["add"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    add.sort();
+    let mut want_add = vec!["q1", q1_copy.as_str()];
+    want_add.sort();
+    assert_eq!(remove, vec![p1_copy.as_str()], "removed carried-pattern member must stay in `remove`");
+    assert_eq!(add, want_add, "newly added external pattern member must expand to whole pattern");
+
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    let b = sk.groups.iter().find(|b| b.id == group).unwrap();
+    assert!(!b.curves.iter().any(|c| c == &p1_copy), "removed pattern copy left the group: {:?}", b.curves);
+    assert!(b.curves.iter().any(|c| c == "q1") && b.curves.iter().any(|c| c == &q1_copy), "external pattern joined whole: {:?}", b.curves);
+    assert_eq!(b.patterns.len(), 1, "only the newly added external pattern is carried now: {:?}", b.patterns);
+    assert_eq!(b.patterns[0].pattern, pat2["pattern"].as_str().unwrap());
+}

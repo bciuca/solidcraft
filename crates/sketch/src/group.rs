@@ -273,6 +273,34 @@ fn group_name(name: Option<String>) -> Result<Option<String>> {
     Ok(name)
 }
 
+impl GroupPattern {
+    /// Whether this carried-pattern record has structurally valid, bounded fields (used by both
+    /// `check_group` and older-build load repair so hostile payloads are never silently cleared).
+    pub fn is_valid_shape(&self) -> bool {
+        let bounded = |v: f64| v.is_finite() && v.abs() < crate::MAX_COORD;
+        let unit = |d: Vec2| bounded(d.x) && bounded(d.y) && (d.len() - 1.0).abs() < 1e-6;
+        let valid_expr = |s: &String| !s.trim().is_empty() && s.len() <= 4096;
+        !self.pattern.is_empty()
+            && self.pattern.len() <= 512
+            && self.dir.is_none_or(unit)
+            && self.dir2.is_none_or(unit)
+            && bounded(self.spacing)
+            && bounded(self.spacing2)
+            && self.offsets.len() <= 500
+            && self.offsets2.len() <= 500
+            && self.offsets.first().is_none_or(|v| *v == 0.0)
+            && self.offsets2.first().is_none_or(|v| *v == 0.0)
+            && self.offsets.iter().all(|v| bounded(*v))
+            && self.offsets2.iter().all(|v| bounded(*v))
+            && self.extent.as_ref().is_none_or(valid_expr)
+            && self.extent2.as_ref().is_none_or(valid_expr)
+            && self.spacing_list.len() <= 500
+            && self.spacing_list2.len() <= 500
+            && self.spacing_list.iter().all(valid_expr)
+            && self.spacing_list2.iter().all(valid_expr)
+    }
+}
+
 /// The checks [`Sketch::validate_groups`] makes of one group, apart from its id.
 fn check_group(b: &SketchGroup) -> Result<()> {
     if b.curves.len() > crate::CEILING_CURVES
@@ -303,7 +331,6 @@ fn check_group(b: &SketchGroup) -> Result<()> {
         return Err(SketchError::Invalid(format!("group `{}` has too long a name", b.id)));
     }
     let bounded = |v: f64| v.is_finite() && v.abs() < crate::MAX_COORD;
-    let unit = |d: Vec2| bounded(d.x) && bounded(d.y) && (d.len() - 1.0).abs() < 1e-6;
     check_length(&b.id, b.length)?;
     if b.points.iter().any(|(_, uv)| !uv.iter().all(|v| bounded(*v)))
         || b.radii.iter().any(|(_, k)| !bounded(*k))
@@ -313,27 +340,7 @@ fn check_group(b: &SketchGroup) -> Result<()> {
                 || !(t.height.is_finite() && t.height > 0.0 && t.height < crate::MAX_COORD)
                 || !bounded(t.letter_spacing)
         })
-        || b.patterns.iter().any(|p| {
-            let valid_expr = |s: &String| !s.trim().is_empty() && s.len() <= 4096;
-            p.pattern.is_empty()
-                || p.pattern.len() > 512
-                || p.dir.is_some_and(|d| !unit(d))
-                || p.dir2.is_some_and(|d| !unit(d))
-                || !bounded(p.spacing)
-                || !bounded(p.spacing2)
-                || p.offsets.len() > 500
-                || p.offsets2.len() > 500
-                || p.offsets.first().is_some_and(|v| *v != 0.0)
-                || p.offsets2.first().is_some_and(|v| *v != 0.0)
-                || p.offsets.iter().any(|v| !bounded(*v))
-                || p.offsets2.iter().any(|v| !bounded(*v))
-                || p.extent.as_ref().is_some_and(|e| !valid_expr(e))
-                || p.extent2.as_ref().is_some_and(|e| !valid_expr(e))
-                || p.spacing_list.len() > 500
-                || p.spacing_list2.len() > 500
-                || p.spacing_list.iter().any(|e| !valid_expr(e))
-                || p.spacing_list2.iter().any(|e| !valid_expr(e))
-        })
+        || b.patterns.iter().any(|p| !p.is_valid_shape())
     {
         return Err(SketchError::Invalid(format!("group `{}` lies too far from its axis for its size", b.id)));
     }
@@ -920,10 +927,11 @@ impl Sketch {
                             }
                         }
                     };
-                    if scaled1 && !rescale_row(row, *count, *spacing, *alignment, gp.extent.as_deref(), &gp.spacing_list) {
+                    let group_scaled = (ratio - 1.0).abs() > 1e-9;
+                    if (scaled1 || group_scaled) && !rescale_row(row, *count, *spacing, *alignment, gp.extent.as_deref(), &gp.spacing_list) {
                         return false;
                     }
-                    if scaled2 && !rescale_row(row2, *count2, *spacing2, *alignment2, gp.extent2.as_deref(), &gp.spacing_list2) {
+                    if (scaled2 || group_scaled) && !rescale_row(row2, *count2, *spacing2, *alignment2, gp.extent2.as_deref(), &gp.spacing_list2) {
                         return false;
                     }
                 }

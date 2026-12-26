@@ -388,6 +388,8 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         if let Some(sketch_id) = followed {
             crate::follow_thin_copies(&mut doc.features, sketch_id, &before, sk);
         }
+        // Retiring a copy group can prune an earlier chained pattern, shifting this pattern's index.
+        let index = sk.patterns.iter().position(|pat| pat.id == id).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();

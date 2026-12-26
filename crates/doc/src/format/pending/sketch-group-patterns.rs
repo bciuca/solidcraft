@@ -9,6 +9,7 @@
 //! there a closed group's carried pattern relations still drive (so a turned or resized grouped
 //! pattern may conflict) and a fixed patterned copy group keeps its axis-length row (which may show
 //! a redundancy mark) until opened in a release that reads these fields. If an older release
-//! ungroups a patterned seed or copy group and resaves the opaque pattern fields, reopening in
-//! this release retires the stale pattern association with a load warning while keeping all
-//! surviving geometry and groups intact.
+//! ungroups a patterned seed or copy group, deletes a carried pattern, or saves a carrying group
+//! while open and resaves the opaque pattern fields, reopening in this release repairs the stale
+//! association with a load warning (retiring dangling patterns and re-closing open groups cleanly)
+//! while keeping all surviving geometry and groups intact.

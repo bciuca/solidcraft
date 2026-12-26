@@ -809,6 +809,38 @@ fn import_records_do_not_spend_the_face_anchor_budget() {
     assert!(nested.contains("nested too deeply"), "{nested}");
 }
 
+// Repeated seed-group references across patterns do not spend the copy-group ceiling, while an
+// over-limit per-pattern `groups` array or copy-group total across instances is still refused.
+#[test]
+fn pattern_seed_groups_do_not_spend_copy_group_budget() {
+    let run_item = |item: &str, start_groups: usize| -> (Option<String>, usize) {
+        let mut summary = SketchSummary::default();
+        let (mut points, mut curves, mut constraints, mut groups) = (0, 0, 0, start_groups);
+        let mut error = None;
+        let _ = PatternItemSeed {
+            summary: &mut summary,
+            points: &mut points,
+            curves: &mut curves,
+            constraints: &mut constraints,
+            groups: &mut groups,
+            error: &mut error,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(item));
+        (summary.size_err.or(error).map(|e| e.to_string()), groups)
+    };
+    let cap = solidcraft_sketch::CEILING_CURVES;
+    let (err, after) = run_item(r#"{"entities":["c1"],"groups":["g1","g2","g3"],"instances":[]}"#, cap);
+    assert!(err.is_none(), "seed group references must not consume copy-group budget: {err:?}");
+    assert_eq!(after, cap, "shared copy-group counter must not include seed references");
+
+    let (err, _) = run_item(r#"{"entities":["c1"],"groups":123,"instances":[]}"#, 0);
+    assert!(err.as_deref().is_some_and(|e| e.contains("sketch too large")), "non-array groups must be refused: {err:?}");
+
+    let (err, _) =
+        run_item(r#"{"entities":["c1"],"groups":["g1"],"instances":[{"points":[],"curves":[],"constraints":[],"groups":[["g1","g2"]]}]}"#, cap);
+    assert!(err.as_deref().is_some_and(|e| e.contains("sketch too large")), "copy-group budget must still enforce ceiling: {err:?}");
+}
+
 struct FeatureItemSeed<'a> {
     error: &'a mut Option<DocError>,
     total_offset_roles: &'a mut usize,
@@ -1971,12 +2003,13 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                     entities = Some(map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?);
                 }
                 "groups" => {
+                    // `pattern.groups` lists seed group references (like `pattern.entities`) and
+                    // may repeat the same seed groups across multiple patterns; enforce the
+                    // per-pattern bound here while `*self.groups` budgets distinct created copy
+                    // groups across `instances`.
                     let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
-                    if is_arr {
-                        *self.groups = self.groups.saturating_add(len);
-                        if *self.groups > solidcraft_sketch::CEILING_CURVES {
-                            groups_ok = false;
-                        }
+                    if !is_arr || len > solidcraft_sketch::CEILING_CURVES {
+                        groups_ok = false;
                     }
                 }
                 "instances" => {

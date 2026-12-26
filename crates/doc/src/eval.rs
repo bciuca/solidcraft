@@ -6777,7 +6777,7 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
             if updated.update_pattern(index, pattern.kind.clone()).is_err() {
                 return false;
             }
-            if let Some(slot) = updated.patterns.get_mut(index) {
+            if let Some(slot) = updated.patterns.iter_mut().find(|p| p.id == pattern.id) {
                 slot.expressions.clone_from(&pattern.expressions);
             }
         }

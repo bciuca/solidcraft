@@ -11689,7 +11689,7 @@ impl Document {
         let counts: Vec<_> = sk
             .patterns
             .iter()
-            .filter(|p| !sk.is_closed_group_pattern(&p.id) && !p.groups.iter().any(|gid| sk.groups.iter().any(|b| b.id == *gid && b.is_open())))
+            .filter(|p| !sk.is_closed_group_pattern(&p.id) && !sk.pattern_has_open_seed_group(p))
             .filter_map(|p| p.count_expression.as_ref().map(|e| (p.id.clone(), e)))
             .map(|(id, e)| {
                 let n = crate::eval::val(vals, e, Kind::Unitless)?;
@@ -11706,9 +11706,11 @@ impl Document {
     pub fn apply_pattern_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use solidcraft_sketch::SketchPatternKind;
         self.apply_pattern_quantities(vals, sk)?;
-        for index in 0..sk.patterns.len() {
+        let pattern_ids: Vec<String> = sk.patterns.iter().map(|p| p.id.clone()).collect();
+        for pat_id in pattern_ids {
+            let Some(index) = sk.patterns.iter().position(|p| p.id == pat_id) else { continue };
             let Some(pattern) = sk.patterns.get(index) else { continue };
-            if sk.is_closed_group_pattern(&pattern.id) || pattern.groups.iter().any(|gid| sk.groups.iter().any(|b| b.id == *gid && b.is_open())) {
+            if sk.is_closed_group_pattern(&pattern.id) || sk.pattern_has_open_seed_group(pattern) {
                 continue;
             }
             let mut kind = pattern.kind.clone();

@@ -859,62 +859,159 @@ impl Sketch {
     /// Interactive drags instead leave the ordinary relations to the held-point solver,
     /// which also supports dragging an instance back through its seed.
     pub fn follow_pattern_seeds(&mut self) {
-        let constraint_indices: std::collections::BTreeMap<_, _> = self.constraints.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let constraint_indices: std::collections::BTreeMap<String, usize> =
+            self.constraints.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
         let held_patterns: std::collections::HashSet<String> =
             self.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.patterns.iter().map(|gp| gp.pattern.clone())).collect();
-        let mut group_copies: Vec<(String, String)> = Vec::new();
-        for pattern in &self.patterns {
-            if held_patterns.contains(&pattern.id) {
-                continue;
-            }
-            for instance in &pattern.instances {
-                for cid in &instance.constraints {
-                    let Some(kind) = constraint_indices.get(cid.as_str()).and_then(|i| self.constraints.get(*i)).map(|c| c.kind.clone()) else {
-                        continue;
-                    };
-                    match kind {
-                        crate::ConstraintKind::PatternPoint { p, q, center, angle, mut offset, directions } => {
-                            for (l, distance) in directions.into_iter().flatten() {
-                                if let Some(crate::Shape::Line { a, b }) = self.shape(l)
-                                    && let Some(u) = (b - a).normalized()
-                                {
-                                    offset += u * distance.x + u.perp() * distance.y;
-                                }
+        // Order producer patterns before any pattern whose seeds, groups, center, or direction
+        // lines reference the producer's copies (even when a reseeded earlier pattern precedes its
+        // producer in `self.patterns`).
+        let n = self.patterns.len();
+        let order: Vec<usize> = if n <= 1 {
+            (0..n).collect()
+        } else {
+            let mut copy_group_owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            let mut copy_curve_owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            let mut copy_point_owner: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            let groups_by_id: std::collections::HashMap<&str, &crate::SketchGroup> = self.groups.iter().map(|g| (g.id.as_str(), g)).collect();
+            for (idx, pat) in self.patterns.iter().enumerate() {
+                for inst in &pat.instances {
+                    for (_, cg) in &inst.groups {
+                        copy_group_owner.insert(cg.as_str(), idx);
+                        if let Some(g) = groups_by_id.get(cg.as_str()) {
+                            copy_curve_owner.insert(g.axis.as_str(), idx);
+                            for cid in &g.curves {
+                                copy_curve_owner.insert(cid.as_str(), idx);
                             }
-                            let Some(seed) = self.point(p) else { continue };
-                            let c = center.and_then(|c| self.point(c)).unwrap_or(Vec2::ZERO);
-                            let d = seed - c;
-                            let (sin, cos) = angle.det_sin_cos();
-                            if let Some(copy) = self.points.get_mut(q) {
-                                copy.pos = c + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + offset;
+                            for (pid, _) in &g.points {
+                                copy_point_owner.insert(pid.as_str(), idx);
                             }
-                        }
-                        crate::ConstraintKind::PatternRadius { a, b } => {
-                            let r = match self.curves.get(a).map(|c| &c.kind) {
-                                Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }) => Some(*r),
-                                _ => None,
-                            };
-                            if let (Some(r), Some(CurveKind::Circle { r: copy, .. } | CurveKind::Ellipse { r: copy, .. })) =
-                                (r, self.curves.get_mut(b).map(|c| &mut c.kind))
-                            {
-                                *copy = r;
+                            for pid in &g.loose {
+                                copy_point_owner.insert(pid.as_str(), idx);
                             }
                         }
-                        _ => {}
+                    }
+                    for cid in &inst.curves {
+                        copy_curve_owner.insert(cid.as_str(), idx);
+                    }
+                    for (_, qid) in &inst.points {
+                        copy_point_owner.insert(qid.as_str(), idx);
                     }
                 }
-                for (seed_g, copy_g) in &instance.groups {
-                    group_copies.push((seed_g.clone(), copy_g.clone()));
+            }
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut indeg: Vec<usize> = vec![0; n];
+            for (idx, pat) in self.patterns.iter().enumerate() {
+                let mut preds: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+                for gid in &pat.groups {
+                    if let Some(&owner) = copy_group_owner.get(gid.as_str())
+                        && owner != idx
+                    {
+                        preds.insert(owner);
+                    }
+                }
+                for eid in &pat.entities {
+                    if let Some(&owner) = copy_curve_owner.get(eid.as_str()).or_else(|| copy_point_owner.get(eid.as_str()))
+                        && owner != idx
+                    {
+                        preds.insert(owner);
+                    }
+                }
+                match &pat.kind {
+                    SketchPatternKind::Circular { center, .. } => {
+                        let pt_id = self.resolve_point(center).and_then(|pi| self.points.get(pi)).map(|p| p.id.as_str());
+                        if let Some(&owner) = copy_point_owner.get(center.as_str()).or_else(|| pt_id.and_then(|pid| copy_point_owner.get(pid)))
+                            && owner != idx
+                        {
+                            preds.insert(owner);
+                        }
+                    }
+                    SketchPatternKind::Rectangular { direction, direction2, .. } => {
+                        for lid in direction.iter().chain(direction2) {
+                            if let Some(&owner) = copy_curve_owner.get(lid.as_str())
+                                && owner != idx
+                            {
+                                preds.insert(owner);
+                            }
+                        }
+                    }
+                }
+                indeg[idx] = preds.len();
+                for pred in preds {
+                    adj[pred].push(idx);
                 }
             }
-        }
-        for (seed_g, copy_g) in group_copies {
-            if let Some(length) = self.groups.iter().find(|b| b.id == seed_g).map(|b| b.length)
-                && let Some(copy) = self.groups.iter_mut().find(|b| b.id == copy_g)
-            {
-                copy.length = length;
+            let mut ready: std::collections::BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+            let mut out = Vec::with_capacity(n);
+            while let Some(u) = ready.pop_first() {
+                out.push(u);
+                for &v in &adj[u] {
+                    indeg[v] = indeg[v].saturating_sub(1);
+                    if indeg[v] == 0 {
+                        ready.insert(v);
+                    }
+                }
             }
-            self.place_group_members(&copy_g);
+            if out.len() < n {
+                for i in 0..n {
+                    if !out.contains(&i) {
+                        out.push(i);
+                    }
+                }
+            }
+            out
+        };
+        for pat_idx in order {
+            if held_patterns.contains(&self.patterns[pat_idx].id) {
+                continue;
+            }
+            let pat_constraints: Vec<String> = self.patterns[pat_idx].instances.iter().flat_map(|i| i.constraints.iter().cloned()).collect();
+            let pat_groups: Vec<(String, String)> = self.patterns[pat_idx].instances.iter().flat_map(|i| i.groups.iter().cloned()).collect();
+            for cid in &pat_constraints {
+                let Some(kind) = constraint_indices.get(cid.as_str()).and_then(|i| self.constraints.get(*i)).map(|c| c.kind.clone()) else {
+                    continue;
+                };
+                match kind {
+                    crate::ConstraintKind::PatternPoint { p, q, center, angle, mut offset, directions } => {
+                        for (l, distance) in directions.into_iter().flatten() {
+                            if let Some(crate::Shape::Line { a, b }) = self.shape(l)
+                                && let Some(u) = (b - a).normalized()
+                            {
+                                offset += u * distance.x + u.perp() * distance.y;
+                            }
+                        }
+                        let Some(seed) = self.point(p) else { continue };
+                        let c = center.and_then(|c| self.point(c)).unwrap_or(Vec2::ZERO);
+                        let d = seed - c;
+                        let (sin, cos) = angle.det_sin_cos();
+                        if let Some(copy) = self.points.get_mut(q) {
+                            copy.pos = c + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + offset;
+                        }
+                    }
+                    crate::ConstraintKind::PatternRadius { a, b } => {
+                        let r = match self.curves.get(a).map(|c| &c.kind) {
+                            Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }) => Some(*r),
+                            _ => None,
+                        };
+                        if let (Some(r), Some(CurveKind::Circle { r: copy, .. } | CurveKind::Ellipse { r: copy, .. })) =
+                            (r, self.curves.get_mut(b).map(|c| &mut c.kind))
+                        {
+                            *copy = r;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Place this pattern's copied group members before any later pattern reads them
+            // (for example, as a circular pattern's center or direction line).
+            for (seed_g, copy_g) in pat_groups {
+                if let Some(length) = self.groups.iter().find(|b| b.id == seed_g).map(|b| b.length)
+                    && let Some(copy) = self.groups.iter_mut().find(|b| b.id == copy_g)
+                {
+                    copy.length = length;
+                }
+                self.place_group_members(&copy_g);
+            }
         }
         self.refresh_pattern_shapes();
     }
@@ -1670,13 +1767,20 @@ impl Sketch {
 }
 
 impl Sketch {
-    /// The spacing dimensions, as (pattern index, second, value, driven).
-    fn spacing_dimensions(&self) -> Vec<(usize, bool, f64, bool)> {
+    /// Whether `pattern` has a seed group currently open for editing its contents (so document
+    /// parameter refreshes defer rebuilding its copies until the seed group closes).
+    pub fn pattern_has_open_seed_group(&self, pattern: &SketchPattern) -> bool {
+        let Some(open) = self.open_group_now() else { return false };
+        pattern.groups.iter().any(|gid| gid == &open.id) || pattern.instances.iter().any(|i| i.groups.iter().any(|(s, _)| s == &open.id))
+    }
+
+    /// The spacing dimensions, as (pattern id, second, value, driven).
+    fn spacing_dimensions(&self) -> Vec<(String, bool, f64, bool)> {
         self.constraints
             .iter()
             .filter_map(|c| match &c.kind {
                 ConstraintKind::PatternSpacing { pattern, second, value } => {
-                    Some((self.patterns.iter().position(|p| p.id == *pattern)?, *second, *value, c.driven))
+                    self.patterns.iter().any(|p| p.id == *pattern).then(|| (pattern.clone(), *second, *value, c.driven))
                 }
                 _ => None,
             })
@@ -1687,8 +1791,9 @@ impl Sketch {
     /// solve can't find. A driven spacing with no copy along it, a count a parameter took to 1,
     /// waits for one.
     pub fn refresh_pattern_spacings(&mut self) -> Result<(), SketchError> {
-        for (index, second, value, driven) in self.spacing_dimensions() {
-            if self.patterns.get(index).is_some_and(|p| self.is_closed_group_pattern(&p.id)) {
+        for (pat_id, second, value, driven) in self.spacing_dimensions() {
+            let Some(index) = self.patterns.iter().position(|p| p.id == pat_id) else { continue };
+            if self.patterns.get(index).is_some_and(|p| self.is_closed_group_pattern(&p.id) || self.pattern_has_open_seed_group(p)) {
                 continue;
             }
             if driven {
@@ -1713,11 +1818,12 @@ impl Sketch {
 
     /// A driven spacing's measured value, as the pattern's own, its relations restated at it.
     pub(crate) fn keep_driven_spacings(&mut self) {
-        for (index, second, value, driven) in self.spacing_dimensions() {
+        for (pat_id, second, value, driven) in self.spacing_dimensions() {
             if !driven || !value.is_finite() || value.abs() > crate::MAX_COORD {
                 continue;
             }
-            if self.patterns.get(index).is_some_and(|p| self.is_closed_group_pattern(&p.id)) {
+            let Some(index) = self.patterns.iter().position(|p| p.id == pat_id) else { continue };
+            if self.patterns.get(index).is_some_and(|p| self.is_closed_group_pattern(&p.id) || self.pattern_has_open_seed_group(p)) {
                 continue;
             }
             let Some(pattern) = self.patterns.get_mut(index) else { continue };
