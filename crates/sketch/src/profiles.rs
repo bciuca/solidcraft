@@ -647,7 +647,9 @@ fn restore_exact(
             _ => false,
         };
         runs.push(match (full, meta) {
-            (Some(seg), Some(meta)) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), meta },
+            (Some(seg), Some(meta)) if whole => {
+                Run::Exact { seg: Box::new(seg), t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), meta }
+            }
             (Some(seg), Some(meta)) => {
                 let a = plain.first().map(|(s, _)| s.start()).unwrap_or_default();
                 let b = plain.last().map(|(s, _)| s.end()).unwrap_or_default();
@@ -656,7 +658,7 @@ fn restore_exact(
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false), meta } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 { Run::Exact { seg: Box::new(seg), t0, t1, fixed, plain, chords: (false, false), meta } } else { Run::Plain(plain) }
             }
             _ => Run::Plain(plain),
         });
@@ -737,7 +739,7 @@ enum Run {
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
     /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up.
     Exact {
-        seg: Seg2,
+        seg: Box<Seg2>,
         t0: f64,
         t1: f64,
         fixed: (bool, bool),
@@ -758,14 +760,14 @@ impl Run {
     fn end_geom(&self) -> Option<(Seg2, f64)> {
         match self {
             Run::Plain(v) => v.last().map(|(s, _)| (*s, 1.0)),
-            Run::Exact { seg, t1, .. } => Some((*seg, *t1)),
+            Run::Exact { seg, t1, .. } => Some((**seg, *t1)),
         }
     }
     /// The segment at the run's start and the parameter of the start on it.
     fn start_geom(&self) -> Option<(Seg2, f64)> {
         match self {
             Run::Plain(v) => v.first().map(|(s, _)| (*s, 0.0)),
-            Run::Exact { seg, t0, .. } => Some((*seg, *t0)),
+            Run::Exact { seg, t0, .. } => Some((**seg, *t0)),
         }
     }
     fn set_end(&mut self, p: Vec2, t: f64) {
@@ -837,7 +839,7 @@ impl Run {
                 }
                 let u0 = if meta.forward { t0 } else { 1.0 - t0 };
                 let u1 = if meta.forward { t1 } else { 1.0 - t1 };
-                out_segs.push(exact_part(seg, t0, t1));
+                out_segs.push(exact_part(*seg, t0, t1));
                 out_sources.push(LoopSegSource { curve: meta.curve, id: meta.id, span: Some((meta.seg_index, meta.seg_count, u0, u1)) });
                 if chords.1
                     && let Some((tail, src)) = plain.last()
