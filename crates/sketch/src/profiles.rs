@@ -57,6 +57,43 @@ fn chord(s: &Seg2) -> f64 {
 
 const MAX_EDGES: usize = 50_000;
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point in the sketch's plane (mm).
+    pub start: Vec2,
+    /// End point in the sketch's plane (mm).
+    pub end: Vec2,
+    /// Normalized parameter range `[t_start, t_end]` on the curve.
+    ///
+    /// Lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction.
+    /// Circles start at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`.
+    /// Ellipses and multi-span splines use `(segment + u) / segment_count`.
+    /// Free-form curves without exact spans use arc-length fraction in `[0.0, 1.0]`.
+    /// A piece crossing the seam of a closed curve continues past `1.0`; `t_start > t_end` means
+    /// the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
+/// Source curve span and parameter range for one segment in a [`Loop2`].
+#[derive(Clone, Debug, PartialEq)]
+struct LoopSegSource {
+    curve: usize,
+    id: String,
+    /// For an exact free-form segment (`Sketch::exact_segs(curve)[seg_index]`):
+    /// `(seg_index, seg_count, u0, u1)` in the loop's direction (`u0 > u1` when reversed).
+    /// `None` for analytic curves and polyline fallbacks.
+    span: Option<(usize, usize, f64, f64)>,
+}
+
+impl LoopSegSource {
+    fn reversed(&self) -> LoopSegSource {
+        LoopSegSource { curve: self.curve, id: self.id.clone(), span: self.span.map(|(k, n, u0, u1)| (k, n, u1, u0)) }
+    }
+}
+
 /// A closed region usable by features, with the ids of the curves bounding it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
@@ -73,6 +110,12 @@ pub struct Profile {
     split_from: Option<Arc<SplitBoundary>>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
+    /// One source per segment of `region.outer.segs`, in outer-loop order (CCW).
+    #[serde(skip)]
+    outer_seg_sources: Vec<LoopSegSource>,
+    /// One source list per hole in `region.holes`, aligned with `region.holes[i].segs` (CW).
+    #[serde(skip)]
+    hole_seg_sources: Vec<Vec<LoopSegSource>>,
     pub area: f64,
     pub centroid: Vec2,
     // Computed before exact-segment restoration; never trusted from serialized input.
@@ -89,6 +132,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Trimmed boundary pieces of the outer loop in counter-clockwise loop order.
+    pub fn outer_pieces(&self, sk: &Sketch) -> Vec<ProfilePiece> {
+        loop_pieces(sk, &self.region.outer, &self.outer_seg_sources)
+    }
+
+    /// Trimmed boundary pieces of each hole loop in clockwise loop order (aligned with `hole_curves`).
+    pub fn hole_pieces(&self, sk: &Sketch) -> Vec<Vec<ProfilePiece>> {
+        self.region.holes.iter().zip(&self.hole_seg_sources).map(|(lp, srcs)| loop_pieces(sk, lp, srcs)).collect()
+    }
     /// Whole source boundaries, certified by complete graph-piece coverage. Crossings that
     /// subdivide the boundary, missing spans and unknown sampled geometry cannot acquire it.
     pub fn whole_curve_boundaries(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {
@@ -538,11 +590,19 @@ fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
 /// Put exact free-form segments back. A loop that runs over all the pieces of one, in order,
 /// gets the whole segment; one that runs over part of it (cut by a crossing) gets the exact
 /// sub-segment, its ends moved to the true crossing with the neighbouring segment. Where that
-/// crossing cannot be found the loop keeps the polyline pieces.
-fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Vec<Seg2> {
+/// crossing cannot be found the loop keeps the polyline pieces. Also returns one [`LoopSegSource`]
+/// per emitted segment.
+fn restore_exact(
+    segs: Vec<Seg2>,
+    curves: &[usize],
+    ids: &[String],
+    tags: &[Option<(Piece, bool)>],
+    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+) -> (Vec<Seg2>, Vec<LoopSegSource>) {
+    let plain_sources = || curves.iter().zip(ids).map(|(&curve, id)| LoopSegSource { curve, id: id.clone(), span: None }).collect();
     let n = segs.len();
-    if n == 0 || tags.len() != n || tags.iter().all(Option::is_none) {
-        return segs;
+    if n == 0 || curves.len() != n || ids.len() != n || tags.len() != n || tags.iter().all(Option::is_none) {
+        return (segs, plain_sources());
     }
     let key = |i: usize| tags.get(i % n).copied().flatten().map(|((ci, k, _, _), fwd)| (ci, k, fwd));
     // Start where a run begins so no run wraps around.
@@ -556,8 +616,21 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
             j += 1;
         }
         let run: Vec<usize> = (i..j).map(|x| (r + x) % n).collect();
-        let plain: Vec<Seg2> = run.iter().filter_map(|x| segs.get(*x).copied()).collect();
+        let plain: Vec<(Seg2, LoopSegSource)> = run
+            .iter()
+            .filter_map(|&x| {
+                let seg = segs.get(x).copied()?;
+                let curve = curves.get(x).copied()?;
+                let id = ids.get(x).cloned()?;
+                Some((seg, LoopSegSource { curve, id, span: None }))
+            })
+            .collect();
         let full = k0.and_then(|(ci, k, fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
+        let meta = k0.and_then(|(ci, k, fwd)| {
+            let id = plain.first().map(|(_, s)| s.id.clone())?;
+            let seg_count = exact.get(&ci)?.len();
+            (seg_count > 0).then_some(ExactSpanMeta { curve: ci, id, seg_index: k, seg_count, forward: fwd })
+        });
         // A run over every piece in order is the whole segment only from end to end: one that
         // starts or stops at a crossing inside its first or last piece (a split piece keeps its
         // tag) has as many pieces but is a part of it (#17462).
@@ -566,25 +639,26 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
                 let order: Vec<usize> = run.iter().filter_map(|x| tags.get(*x).copied().flatten().map(|((_, _, p, _), _)| p)).collect();
                 let want: Vec<usize> = if fwd { (0..cnt).collect() } else { (0..cnt).rev().collect() };
                 let ends = match (plain.first(), plain.last()) {
-                    (Some(a), Some(b)) => a.start().dist(seg.start()) < MERGE_TOL && b.end().dist(seg.end()) < MERGE_TOL,
+                    (Some((a, _)), Some((b, _))) => a.start().dist(seg.start()) < MERGE_TOL && b.end().dist(seg.end()) < MERGE_TOL,
                     _ => false,
                 };
                 order == want && ends
             }
             _ => false,
         };
-        runs.push(match full {
-            Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false) },
-            Some(seg) => {
-                let (a, b) = (plain.first().map(Seg2::start).unwrap_or_default(), plain.last().map(Seg2::end).unwrap_or_default());
+        runs.push(match (full, meta) {
+            (Some(seg), Some(meta)) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), meta },
+            (Some(seg), Some(meta)) => {
+                let a = plain.first().map(|(s, _)| s.start()).unwrap_or_default();
+                let b = plain.last().map(|(s, _)| s.end()).unwrap_or_default();
                 let (t0, t1) = (seg.closest_param(a), seg.closest_param(b));
                 // Ends that are the segment's own ends need no search.
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false), meta } } else { Run::Plain(plain) }
             }
-            None => Run::Plain(plain),
+            _ => Run::Plain(plain),
         });
         i = j;
     }
@@ -627,7 +701,21 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
             }
         }
     }
-    runs.into_iter().flat_map(Run::into_segs).collect()
+    let mut out_segs = Vec::new();
+    let mut out_sources = Vec::new();
+    for run in runs {
+        run.push_into(&mut out_segs, &mut out_sources);
+    }
+    (out_segs, out_sources)
+}
+
+/// Source identity of an exact free-form span carried through [`restore_exact`].
+struct ExactSpanMeta {
+    curve: usize,
+    id: String,
+    seg_index: usize,
+    seg_count: usize,
+    forward: bool,
 }
 
 /// How a cut of a curve merges with the cuts next to it, in order of precedence.
@@ -645,7 +733,7 @@ enum Cut {
 
 /// A stretch of a profile loop: plain segments, or (part of) an exact free-form segment.
 enum Run {
-    Plain(Vec<Seg2>),
+    Plain(Vec<(Seg2, LoopSegSource)>),
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
     /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up.
     Exact {
@@ -653,36 +741,37 @@ enum Run {
         t0: f64,
         t1: f64,
         fixed: (bool, bool),
-        plain: Vec<Seg2>,
+        plain: Vec<(Seg2, LoopSegSource)>,
         chords: (bool, bool),
+        meta: ExactSpanMeta,
     },
 }
 
 impl Run {
     fn end(&self) -> Vec2 {
         match self {
-            Run::Plain(v) => v.last().map(Seg2::end).unwrap_or_default(),
+            Run::Plain(v) => v.last().map(|(s, _)| s.end()).unwrap_or_default(),
             Run::Exact { seg, t1, .. } => seg.point_at(*t1),
         }
     }
     /// The segment at the run's end and the parameter of the end on it.
     fn end_geom(&self) -> Option<(Seg2, f64)> {
         match self {
-            Run::Plain(v) => v.last().map(|s| (*s, 1.0)),
+            Run::Plain(v) => v.last().map(|(s, _)| (*s, 1.0)),
             Run::Exact { seg, t1, .. } => Some((*seg, *t1)),
         }
     }
     /// The segment at the run's start and the parameter of the start on it.
     fn start_geom(&self) -> Option<(Seg2, f64)> {
         match self {
-            Run::Plain(v) => v.first().map(|s| (*s, 0.0)),
+            Run::Plain(v) => v.first().map(|(s, _)| (*s, 0.0)),
             Run::Exact { seg, t0, .. } => Some((*seg, *t0)),
         }
     }
     fn set_end(&mut self, p: Vec2, t: f64) {
         match self {
             Run::Plain(v) => {
-                if let Some(s) = v.last_mut() {
+                if let Some((s, _)) = v.last_mut() {
                     *s = with_end(*s, p);
                 }
             }
@@ -692,7 +781,7 @@ impl Run {
     fn set_start(&mut self, p: Vec2, t: f64) {
         match self {
             Run::Plain(v) => {
-                if let Some(s) = v.first_mut() {
+                if let Some((s, _)) = v.first_mut() {
                     *s = with_end(s.reversed(), p).reversed();
                 }
             }
@@ -701,11 +790,11 @@ impl Run {
     }
     /// No exact crossing at the end: the exact curve stops at the last piece's start, a chord after.
     fn give_up_end(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords, .. } = self
             && !fixed.1
         {
             let t = match plain.as_slice() {
-                [_, .., last] => seg.closest_param(last.start()),
+                [_, .., (last, _)] => seg.closest_param(last.start()),
                 _ => *t0,
             };
             if t - *t0 > 1e-9 {
@@ -717,11 +806,11 @@ impl Run {
     }
     /// No exact crossing at the start: a chord, then the exact curve from the first piece's end.
     fn give_up_start(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords, .. } = self
             && !fixed.0
         {
             let t = match plain.as_slice() {
-                [first, .., _] => seg.closest_param(first.end()),
+                [(first, _), .., _] => seg.closest_param(first.end()),
                 _ => *t1,
             };
             if *t1 - t > 1e-9 {
@@ -731,13 +820,31 @@ impl Run {
             }
         }
     }
-    fn into_segs(self) -> Vec<Seg2> {
+    fn push_into(self, out_segs: &mut Vec<Seg2>, out_sources: &mut Vec<LoopSegSource>) {
         match self {
-            Run::Plain(v) => v,
-            Run::Exact { seg, t0, t1, plain, chords, .. } => {
-                let head = plain.first().filter(|_| chords.0).copied();
-                let tail = plain.last().filter(|_| chords.1).copied();
-                head.into_iter().chain([exact_part(seg, t0, t1)]).chain(tail).collect()
+            Run::Plain(v) => {
+                for (seg, src) in v {
+                    out_segs.push(seg);
+                    out_sources.push(src);
+                }
+            }
+            Run::Exact { seg, t0, t1, plain, chords, meta, .. } => {
+                if chords.0
+                    && let Some((head, src)) = plain.first()
+                {
+                    out_segs.push(*head);
+                    out_sources.push(src.clone());
+                }
+                let u0 = if meta.forward { t0 } else { 1.0 - t0 };
+                let u1 = if meta.forward { t1 } else { 1.0 - t1 };
+                out_segs.push(exact_part(seg, t0, t1));
+                out_sources.push(LoopSegSource { curve: meta.curve, id: meta.id, span: Some((meta.seg_index, meta.seg_count, u0, u1)) });
+                if chords.1
+                    && let Some((tail, src)) = plain.last()
+                {
+                    out_segs.push(*tail);
+                    out_sources.push(src.clone());
+                }
             }
         }
     }
@@ -1903,6 +2010,8 @@ struct IslandLoop {
     lp: Loop2,
     poly: Ring<Vec2>,
     ids: Vec<String>,
+    /// One source per segment of `lp.segs`, in the loop's direction of travel.
+    seg_sources: Vec<LoopSegSource>,
     /// For each piece of `ids`, the other curves lying on it ([`without_overlaps`]).
     alternates: Vec<Vec<String>>,
     split_from: Option<Arc<SplitBoundary>>,
@@ -1921,7 +2030,12 @@ impl IslandLoop {
         let poly = lp.polyline(CONTAINS_TOL);
         let bounds = poly.bounds();
         let area = lp.signed_area().abs();
-        IslandLoop { lp, poly, ids, alternates: Vec::new(), split_from: None, comp, complete, key, bounds, area }
+        IslandLoop { lp, poly, ids, seg_sources: Vec::new(), alternates: Vec::new(), split_from: None, comp, complete, key, bounds, area }
+    }
+
+    fn with_seg_sources(mut self, seg_sources: Vec<LoopSegSource>) -> IslandLoop {
+        self.seg_sources = seg_sources;
+        self
     }
 
     fn with_alternates(mut self, alternates: Vec<Vec<String>>) -> IslandLoop {
@@ -1932,7 +2046,13 @@ impl IslandLoop {
     /// Rough size, for bounding the cache.
     fn weight(&self) -> usize {
         let shared = self.split_from.as_ref().map_or(0, |split| split.curves.len().div_ceil(split.pieces));
-        self.lp.segs.len() + self.poly.len() + self.ids.len() + self.alternates.iter().map(Vec::len).sum::<usize>() + shared + 1
+        self.lp.segs.len()
+            + self.poly.len()
+            + self.ids.len()
+            + self.seg_sources.len()
+            + self.alternates.iter().map(Vec::len).sum::<usize>()
+            + shared
+            + 1
     }
 }
 
@@ -2948,13 +3068,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         continue;
                     }
                     whole_loops.push((c, r, linked));
-                    loops.push(IslandLoop::new(
-                        Loop2::circle(c, r),
-                        vec![id.clone()],
-                        usize::MAX - *ci,
-                        whole_graph_complete.then(|| vec![id.clone()]),
-                        (0, *ci, 0),
-                    ));
+                    loops.push(
+                        IslandLoop::new(
+                            Loop2::circle(c, r),
+                            vec![id.clone()],
+                            usize::MAX - *ci,
+                            whole_graph_complete.then(|| vec![id.clone()]),
+                            (0, *ci, 0),
+                        )
+                        .with_seg_sources(vec![LoopSegSource { curve: *ci, id: id.clone(), span: None }]),
+                    );
                     continue;
                 }
                 let mut bounds: Vec<f64> =
@@ -3099,6 +3222,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             let mut edge_nodes = Vec::new();
             let mut edge_analytic = Vec::new();
             let mut ids = Vec::new();
+            let mut edge_curves = Vec::new();
             let mut alts: Vec<Vec<String>> = Vec::new();
             let mut ptags: Vec<Option<(Piece, bool)>> = Vec::new();
             let mut coverage_tags = Vec::new();
@@ -3107,6 +3231,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 segs.push(seg);
                 edge_nodes.push((from, to));
                 ids.push(e.id.clone());
+                edge_curves.push(e.curve);
                 alts.push(also.get(h / 2).cloned().unwrap_or_default());
                 ptags.push(e.tag.map(|t| (t, h.is_multiple_of(2))));
                 coverage_tags.push(coverage.get(h / 2).copied().flatten().map(|t| (t, h.is_multiple_of(2))));
@@ -3125,12 +3250,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut edge_nodes, &keep);
                 kept(&mut edge_analytic, &keep);
                 kept(&mut ids, &keep);
+                kept(&mut edge_curves, &keep);
                 kept(&mut alts, &keep);
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &exact), ENDPOINT_JOIN_TOL) };
+            let (restored, seg_sources) = restore_exact(segs, &edge_curves, &ids, &ptags, &exact);
+            let lp = Loop2 { segs: close_line_joints(restored, ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two
@@ -3157,7 +3284,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let curve = edges.get(start / 2).map(|e| e.curve).unwrap_or(usize::MAX);
                 let complete = whole_graph_complete.then(|| complete_loop(&coverage_tags, &expected, sk)).flatten();
                 traced.push((loops.len(), hs, 2.0 * area.abs() < LOBE_WIDTH * perimeter));
-                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts));
+                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts).with_seg_sources(seg_sources));
             }
         }
         record_splits(&before, &edges, &twins, &curve_end_index, &traced, &mut loops);
@@ -3530,6 +3657,9 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
             *kids = without_repeated_loops(kids, |k| loops.get(k).map(|(l, ..)| *l), |k| areas.get(k).copied().unwrap_or(0.0));
         }
     }
+    let oriented_sources = |srcs: &[LoopSegSource], reverse: bool| -> Vec<LoopSegSource> {
+        if reverse { srcs.iter().rev().map(LoopSegSource::reversed).collect() } else { srcs.to_vec() }
+    };
     let out: Vec<Profile> = loops
         .iter()
         .enumerate()
@@ -3537,6 +3667,15 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
             let kids: Vec<usize> = kids_of.get(i).cloned().unwrap_or_default();
             let holes: Vec<Loop2> = kids.iter().filter_map(|k| loops.get(*k).map(|(h, _, _, _)| h.ccw().reversed())).collect();
             let hole_curves: Vec<Vec<String>> = kids.iter().filter_map(|k| loops.get(*k).map(|(_, ids, _, _)| (*ids).clone())).collect();
+            let outer_seg_sources = all.get(i).map(|(_, il)| oriented_sources(&il.seg_sources, !l.is_ccw())).unwrap_or_default();
+            let hole_seg_sources = kids
+                .iter()
+                .filter_map(|k| {
+                    let h = loops.get(*k)?.0;
+                    let il = all.get(*k)?.1;
+                    Some(oriented_sources(&il.seg_sources, h.is_ccw()))
+                })
+                .collect();
             let region = Region2 { outer: l.ccw(), holes };
             let area = region.area();
             let centroid = region.centroid();
@@ -3550,6 +3689,8 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 outer_alternates: all.get(i).map(|(_, l)| l.alternates.clone()).unwrap_or_default(),
                 split_from: all.get(i).and_then(|(_, l)| l.split_from.clone()),
                 hole_curves,
+                outer_seg_sources,
+                hole_seg_sources,
                 area,
                 centroid,
                 complete_outer: (*complete_outer).clone(),
@@ -3837,6 +3978,193 @@ pub fn distinct_curves(ids: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn is_closed_curve(kind: &CurveKind) -> bool {
+    matches!(kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
+}
+
+fn wrap_arc_offset(angle: f64, base: f64, total_sweep: f64) -> f64 {
+    let off = (angle - base).rem_euclid(TAU);
+    if off > total_sweep && TAU - off <= (TAU - total_sweep) * 0.5 { 0.0 } else { off.clamp(0.0, total_sweep) }
+}
+
+fn arc_piece_params(seg: &Seg2, base: f64, total_sweep: f64, full_circle: bool) -> Option<[f64; 2]> {
+    let Seg2::Arc { start: arc_start, sweep, .. } = *seg else { return None };
+    if !arc_start.is_finite() || !sweep.is_finite() || !base.is_finite() || !total_sweep.is_finite() || total_sweep <= 1e-12 {
+        return None;
+    }
+    if full_circle {
+        let span = sweep.abs() / TAU;
+        return Some(if sweep >= 0.0 {
+            let t0 = (arc_start - base).rem_euclid(TAU) / TAU;
+            [t0, t0 + span]
+        } else {
+            let t1 = (arc_start + sweep - base).rem_euclid(TAU) / TAU;
+            [t1 + span, t1]
+        });
+    }
+    Some(if sweep >= 0.0 {
+        let off0 = wrap_arc_offset(arc_start, base, total_sweep);
+        let t0 = (off0 / total_sweep).clamp(0.0, 1.0);
+        let t1 = ((off0 + sweep) / total_sweep).clamp(0.0, 1.0);
+        [t0, t1]
+    } else {
+        let off1 = wrap_arc_offset(arc_start + sweep, base, total_sweep);
+        let t1 = (off1 / total_sweep).clamp(0.0, 1.0);
+        let t0 = ((off1 - sweep) / total_sweep).clamp(0.0, 1.0);
+        [t0, t1]
+    })
+}
+
+fn project_onto_polyline(pts: &[Vec2], p: Vec2) -> Option<f64> {
+    if pts.len() < 2 || !p.is_finite() {
+        return None;
+    }
+    let total: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    if !total.is_finite() || total <= 1e-12 {
+        return Some(0.0);
+    }
+    let mut best_dist = f64::INFINITY;
+    let mut best_len = 0.0;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let line = Seg2::Line { a, b };
+        let len = line.length();
+        let u = line.closest_param(p);
+        let dist = line.point_at(u).dist(p);
+        if dist < best_dist {
+            best_dist = dist;
+            best_len = acc + u * len;
+        }
+        acc += len;
+    }
+    Some((best_len / total).clamp(0.0, 1.0))
+}
+
+fn project_onto_curve(sk: &Sketch, ci: usize, p: Vec2) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    if let Some(ex) = sk.exact_segs(ci)
+        && !ex.is_empty()
+    {
+        let n = ex.len() as f64;
+        let mut best: Option<(f64, f64)> = None;
+        for (k, seg) in ex.iter().enumerate() {
+            let u = seg.closest_param(p).clamp(0.0, 1.0);
+            let dist = seg.point_at(u).dist(p);
+            if best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, (k as f64 + u) / n));
+            }
+        }
+        return best.map(|(_, t)| t.clamp(0.0, 1.0));
+    }
+    project_onto_polyline(&sk.polyline(ci), p)
+}
+
+fn seg_params(sk: &Sketch, seg: &Seg2, src: &LoopSegSource) -> Option<[f64; 2]> {
+    if let Some((k, n, u0, u1)) = src.span {
+        if n == 0 {
+            return None;
+        }
+        let denom = n as f64;
+        let t0 = ((k as f64) + u0) / denom;
+        let t1 = ((k as f64) + u1) / denom;
+        return (t0.is_finite() && t1.is_finite()).then_some([t0, t1]);
+    }
+    let curve = sk.curves.get(src.curve)?;
+    match curve.kind {
+        CurveKind::Line { a, b } => {
+            let (pa, pb) = (sk.point(a)?, sk.point(b)?);
+            let line = Seg2::Line { a: pa, b: pb };
+            if !line.length().is_finite() || line.length() < 1e-12 {
+                return Some([0.0, 0.0]);
+            }
+            Some([line.closest_param(seg.start()), line.closest_param(seg.end())])
+        }
+        CurveKind::Circle { .. } => arc_piece_params(seg, 0.0, TAU, true),
+        CurveKind::Arc { .. } => match sk.shape(src.curve)? {
+            Shape::Round { start, sweep, .. } => arc_piece_params(seg, start, sweep, false),
+            _ => None,
+        },
+        _ => {
+            let t0 = project_onto_curve(sk, src.curve, seg.start())?;
+            let t1 = project_onto_curve(sk, src.curve, seg.end())?;
+            Some([t0, t1])
+        }
+    }
+}
+
+fn normalize_closed_params(params: [f64; 2]) -> [f64; 2] {
+    let min = params[0].min(params[1]);
+    let shift = -min.floor();
+    if shift.is_finite() && shift != 0.0 { [params[0] + shift, params[1] + shift] } else { params }
+}
+
+fn try_merge_piece(prev: &ProfilePiece, next: &ProfilePiece, closed: bool) -> Option<ProfilePiece> {
+    if prev.curve != next.curve || prev.end.dist(next.start) > ENDPOINT_JOIN_TOL {
+        return None;
+    }
+    let dp = prev.params[1] - prev.params[0];
+    let dn = next.params[1] - next.params[0];
+    if dp * dn <= 0.0 {
+        return None;
+    }
+    let gap = prev.params[1] - next.params[0];
+    let shift = if closed { gap.round() } else { 0.0 };
+    if (gap - shift).abs() > 1e-4 {
+        return None;
+    }
+    let new_end = next.params[1] + shift;
+    if closed && (new_end - prev.params[0]).abs() > 1.0 + 1e-4 {
+        return None;
+    }
+    let params = if closed { normalize_closed_params([prev.params[0], new_end]) } else { [prev.params[0], new_end] };
+    Some(ProfilePiece { curve: prev.curve.clone(), start: prev.start, end: next.end, params })
+}
+
+fn loop_pieces(sk: &Sketch, lp: &Loop2, srcs: &[LoopSegSource]) -> Vec<ProfilePiece> {
+    if lp.segs.is_empty() || lp.segs.len() != srcs.len() {
+        return Vec::new();
+    }
+    let mut raw: Vec<(ProfilePiece, bool)> = Vec::with_capacity(lp.segs.len());
+    for (seg, src) in lp.segs.iter().zip(srcs) {
+        let Some(params) = seg_params(sk, seg, src) else { return Vec::new() };
+        let (start, end) = (seg.start(), seg.end());
+        if !start.is_finite() || !end.is_finite() || !params[0].is_finite() || !params[1].is_finite() {
+            return Vec::new();
+        }
+        let closed = sk.curves.get(src.curve).is_some_and(|c| is_closed_curve(&c.kind));
+        let params = if closed { normalize_closed_params(params) } else { params };
+        raw.push((ProfilePiece { curve: src.id.clone(), start, end, params }, closed));
+    }
+    let len = raw.len();
+    let start_at = if len > 1 {
+        (0..len)
+            .find(|&i| {
+                let prev = &raw[(i + len - 1) % len];
+                let curr = &raw[i];
+                !(prev.1 == curr.1 && try_merge_piece(&prev.0, &curr.0, curr.1).is_some())
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut out: Vec<(ProfilePiece, bool)> = Vec::with_capacity(len);
+    for offset in 0..len {
+        let (piece, closed) = raw[(start_at + offset) % len].clone();
+        if let Some((last, last_closed)) = out.last_mut()
+            && *last_closed == closed
+            && let Some(merged) = try_merge_piece(last, &piece, closed)
+        {
+            *last = merged;
+        } else {
+            out.push((piece, closed));
+        }
+    }
+    out.into_iter().map(|(p, _)| p).collect()
 }
 
 /// Whether `a` and `b` represent the same shared boundary segment: their endpoints meet within
@@ -5376,6 +5704,8 @@ mod tests {
                     outer_alternates: all[i].1.alternates.clone(),
                     split_from: all[i].1.split_from.clone(),
                     hole_curves,
+                    outer_seg_sources: Vec::new(),
+                    hole_seg_sources: Vec::new(),
                     area,
                     centroid,
                     complete_outer: (*complete_outer).clone(),
@@ -6687,5 +7017,143 @@ mod tests {
             }
             assert_eq!(computed, [fit + extra, extra + 1, extra + 1, extra + 1]);
         }
+    }
+
+    fn assert_piece_loop_closed(pieces: &[ProfilePiece]) {
+        assert!(!pieces.is_empty());
+        for i in 0..pieces.len() {
+            let a = &pieces[i];
+            let b = &pieces[(i + 1) % pieces.len()];
+            assert!(a.end.dist(b.start) < 1e-4, "gap between {} ({:?}) and {} ({:?})", a.curve, a.end, b.curve, b.start);
+        }
+    }
+
+    #[test]
+    fn profile_pieces_cover_overlapping_rectangles_and_reversed_edges() {
+        let mut sk = Sketch::new();
+        let rect = |sk: &mut Sketch, x0: f64, y0: f64, x1: f64, y1: f64, pfx: &str| {
+            let a = sk.add_point(Vec2::new(x0, y0), None).unwrap();
+            let b = sk.add_point(Vec2::new(x1, y0), None).unwrap();
+            let c = sk.add_point(Vec2::new(x1, y1), None).unwrap();
+            let d = sk.add_point(Vec2::new(x0, y1), None).unwrap();
+            [
+                sk.add_curve(CurveKind::Line { a, b }, Some(&format!("{pfx}1"))).unwrap(),
+                sk.add_curve(CurveKind::Line { a: b, b: c }, Some(&format!("{pfx}2"))).unwrap(),
+                sk.add_curve(CurveKind::Line { a: c, b: d }, Some(&format!("{pfx}3"))).unwrap(),
+                sk.add_curve(CurveKind::Line { a: d, b: a }, Some(&format!("{pfx}4"))).unwrap(),
+            ]
+        };
+        rect(&mut sk, 0.0, 0.0, 40.0, 20.0, "a");
+        rect(&mut sk, 20.0, 10.0, 60.0, 30.0, "b");
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 3);
+        let p0 = profiles.iter().find(|p| (p.area - 600.0).abs() < 1e-6 && p.centroid.x < 30.0).unwrap();
+        let p2 = profiles.iter().find(|p| (p.area - 200.0).abs() < 1e-6).unwrap();
+        let outer0 = p0.outer_pieces(&sk);
+        let outer2 = p2.outer_pieces(&sk);
+        assert_eq!(outer0.len(), 6);
+        assert_eq!(outer2.len(), 4);
+        assert_piece_loop_closed(&outer0);
+        assert_piece_loop_closed(&outer2);
+        let a2_in_0 = outer0.iter().find(|pc| pc.curve == "a2").unwrap();
+        assert!(a2_in_0.start.dist(Vec2::new(40.0, 0.0)) < 1e-6);
+        assert!(a2_in_0.end.dist(Vec2::new(40.0, 10.0)) < 1e-6);
+        assert!((a2_in_0.params[0] - 0.0).abs() < 1e-6 && (a2_in_0.params[1] - 0.5).abs() < 1e-6);
+        let b1_in_0 = outer0.iter().find(|pc| pc.curve == "b1").unwrap();
+        assert!(b1_in_0.start.dist(Vec2::new(40.0, 10.0)) < 1e-6);
+        assert!(b1_in_0.end.dist(Vec2::new(20.0, 10.0)) < 1e-6);
+        assert!((b1_in_0.params[0] - 0.5).abs() < 1e-6 && (b1_in_0.params[1] - 0.0).abs() < 1e-6);
+        let a2_in_2 = outer2.iter().find(|pc| pc.curve == "a2").unwrap();
+        assert!(a2_in_2.start.dist(Vec2::new(40.0, 10.0)) < 1e-6);
+        assert!(a2_in_2.end.dist(Vec2::new(40.0, 20.0)) < 1e-6);
+        assert!((a2_in_2.params[0] - 0.5).abs() < 1e-6 && (a2_in_2.params[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn profile_pieces_cover_circle_ellipse_holes_and_cut_seam() {
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(-50.0, -50.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(50.0, -50.0), None).unwrap();
+        let c = sk.add_point(Vec2::new(50.0, 50.0), None).unwrap();
+        let d = sk.add_point(Vec2::new(-50.0, 50.0), None).unwrap();
+        sk.add_curve(CurveKind::Line { a, b }, Some("r1")).unwrap();
+        sk.add_curve(CurveKind::Line { a: b, b: c }, Some("r2")).unwrap();
+        sk.add_curve(CurveKind::Line { a: c, b: d }, Some("r3")).unwrap();
+        sk.add_curve(CurveKind::Line { a: d, b: a }, Some("r4")).unwrap();
+        sk.add_circle(Vec2::new(-20.0, 0.0), 10.0, None, Some("circ")).unwrap();
+        let ec = sk.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+        let em = sk.add_point(Vec2::new(32.0, 0.0), None).unwrap();
+        sk.add_curve(CurveKind::Ellipse { c: ec, m: em, r: 6.0 }, Some("ell")).unwrap();
+        let profiles = find_profiles(&sk);
+        let plate = profiles.iter().find(|p| p.hole_curves.len() == 2).unwrap();
+        let holes = plate.hole_pieces(&sk);
+        assert_eq!(holes.len(), 2);
+        for hole in &holes {
+            assert_eq!(hole.len(), 1, "whole circle/ellipse hole merges into one piece: {hole:?}");
+            assert_piece_loop_closed(hole);
+            assert!((hole[0].params[0] - 1.0).abs() < 1e-6 && hole[0].params[1].abs() < 1e-6, "CW hole: {:?}", hole[0]);
+        }
+
+        // Circle cut across angle 0 (seam) by vertical line x = 0.
+        let mut sk2 = Sketch::new();
+        sk2.add_circle(Vec2::new(0.0, 0.0), 10.0, None, Some("c0")).unwrap();
+        let top = sk2.add_point(Vec2::new(0.0, 15.0), None).unwrap();
+        let bot = sk2.add_point(Vec2::new(0.0, -15.0), None).unwrap();
+        sk2.add_curve(CurveKind::Line { a: bot, b: top }, Some("cut")).unwrap();
+        let ps = find_profiles(&sk2);
+        assert_eq!(ps.len(), 2);
+        let right = ps.iter().find(|p| p.centroid.x > 0.0).unwrap();
+        let right_pieces = right.outer_pieces(&sk2);
+        assert_piece_loop_closed(&right_pieces);
+        let arc_piece = right_pieces.iter().find(|pc| pc.curve == "c0").unwrap();
+        assert!((arc_piece.params[0] - 0.75).abs() < 1e-6 && (arc_piece.params[1] - 1.25).abs() < 1e-6, "{arc_piece:?}");
+
+        // Deserialized profile (skipped seg sources) stays safe and returns empty.
+        let copy: Profile = serde_json::from_str(&serde_json::to_string(plate).unwrap()).unwrap();
+        assert!(copy.outer_pieces(&sk).is_empty());
+        assert!(copy.hole_pieces(&sk).is_empty());
+    }
+
+    #[test]
+    fn profile_pieces_cover_cut_spline_and_cut_arc() {
+        let mut sk = Sketch::new();
+        let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(10.0, 12.0), None).unwrap();
+        let p2 = sk.add_point(Vec2::new(20.0, 12.0), None).unwrap();
+        let p3 = sk.add_point(Vec2::new(30.0, 0.0), None).unwrap();
+        sk.add_curve(
+            CurveKind::Spline { pts: vec![p0, p1, p2, p3], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() },
+            Some("sp"),
+        )
+        .unwrap();
+        let la = sk.add_point(Vec2::new(0.0, 4.0), None).unwrap();
+        let lb = sk.add_point(Vec2::new(30.0, 4.0), None).unwrap();
+        sk.add_curve(CurveKind::Line { a: la, b: lb }, Some("h")).unwrap();
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 1);
+        let pieces = ps[0].outer_pieces(&sk);
+        assert_eq!(pieces.len(), 2);
+        assert_piece_loop_closed(&pieces);
+        let sp = pieces.iter().find(|pc| pc.curve == "sp").unwrap();
+        assert!(sp.params[0] > 0.05 && sp.params[1] < 0.95 && sp.params[0] < sp.params[1], "{sp:?}");
+        assert!((sp.start.y - 4.0).abs() < 1e-4 && (sp.end.y - 4.0).abs() < 1e-4, "{sp:?}");
+
+        let mut sk_arc = Sketch::new();
+        let ac = sk_arc.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let aa = sk_arc.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let ab = sk_arc.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+        sk_arc.add_curve(CurveKind::Arc { c: ac, a: aa, b: ab }, Some("arc")).unwrap();
+        let xa = sk_arc.add_point(Vec2::new(-12.0, 5.0), None).unwrap();
+        let xb = sk_arc.add_point(Vec2::new(12.0, 5.0), None).unwrap();
+        sk_arc.add_curve(CurveKind::Line { a: xa, b: xb }, Some("chord")).unwrap();
+        let aps = find_profiles(&sk_arc);
+        assert_eq!(aps.len(), 1);
+        let apieces = aps[0].outer_pieces(&sk_arc);
+        assert_eq!(apieces.len(), 2);
+        assert_piece_loop_closed(&apieces);
+        let arc_pc = apieces.iter().find(|pc| pc.curve == "arc").unwrap();
+        // asin(5/10) = 30° = 1/6 of a 180° arc.
+        assert!((arc_pc.params[0] - 1.0 / 6.0).abs() < 1e-6, "{arc_pc:?}");
+        assert!((arc_pc.params[1] - 5.0 / 6.0).abs() < 1e-6, "{arc_pc:?}");
     }
 }
