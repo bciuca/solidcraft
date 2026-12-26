@@ -4621,6 +4621,43 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
         run(&mut ps, "parameters.change", json!({"changes": {"k3d": "4"}}));
         let wire_at = sketch(&ps).wires.last().and_then(|w| w.fit.first().copied()).expect("3D wire point exists");
         assert!((wire_at.x - 40.0).abs() < 1e-6 && (wire_at.z - 5.0).abs() < 1e-6, "3D point followed shared param k3d: {wire_at:?}");
+
+        // Sharing a carried pattern's count parameter `k_rule` with a sheet metal rule expression
+        // (`k_factor = k_rule / 10`) also gives `k_rule` a free reader in single & batch updates.
+        run(&mut ps, "parameters.add", json!({"name": "k_rule", "expression": "3", "unit": ""}));
+        run(&mut ps, "sketch.circle.center", json!({"center": [0, 120], "radius": 3, "id": "c_rule"}));
+        run(&mut ps, "sketch.pattern.rectangular", json!({"entities": ["c_rule"], "count": "k_rule", "spacing": 15}));
+        run(&mut ps, "sketch.group.make", json!({"curves": ["c_rule"], "scale": "fixed", "name": "ParamRule"}));
+        let why_rule = refused(&mut ps, "parameters.change", json!({"name": "k_rule", "expression": "4"}));
+        assert!(why_rule.contains("group ParamRule") && why_rule.contains("Edit Group Contents"), "{why_rule}");
+        run(&mut ps, "sheet.manage_rules", json!({"name": "SharedRule", "thickness": "1.5 mm", "bend_radius": "2 mm", "k_factor": "k_rule / 10"}));
+        run(&mut ps, "parameters.change", json!({"name": "k_rule", "expression": "4"}));
+        run(&mut ps, "parameters.change", json!({"changes": {"k_rule": "5"}}));
+
+        // Changing a parameter shared with a carried pattern's PatternSpacing dimension (`30 -> 45 mm`)
+        // while its Fixed group is closed defers updating the pattern; opening or ungrouping the
+        // unchanged group preserves the parameter binding and applies spacing 45 immediately.
+        for release_cmd in ["sketch.group.open", "sketch.group.ungroup"] {
+            let mut def = new_sketch();
+            run(&mut def, "parameters.add", json!({"name": "gap", "expression": "30 mm"}));
+            run(&mut def, "sketch.point", json!({"point": ["gap", "0"], "id": "free_gap"}));
+            run(&mut def, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["gl1"]}));
+            let gpat = run(&mut def, "sketch.pattern.rectangular", json!({"entities": ["gl1"], "count": 2, "spacing": "gap"}));
+            let copy_l = ids(&gpat["curves"])[0].clone();
+            let sp_cid = ids(&gpat["dimensions"])[0].clone();
+            let gid = run(&mut def, "sketch.group.make", json!({"curves": ["gl1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+            run(&mut def, "parameters.change", json!({"name": "gap", "expression": "45 mm"}));
+            assert!((at(&def, &format!("{copy_l}.start")).x - 30.0).abs() < 1e-4, "closed group holds copies at 30 while closed");
+            run(&mut def, release_cmd, json!({"group": &gid}));
+            let sk = sketch(&def);
+            let spacing_c = sk.constraints.iter().find(|c| c.id == sp_cid).expect("PatternSpacing dimension must survive release");
+            assert!(spacing_c.param.is_some(), "PatternSpacing parameter binding must survive release on {release_cmd}");
+            assert!(
+                (at(&def, &format!("{copy_l}.start")).x - 45.0).abs() < 1e-4,
+                "released carried pattern must adopt deferred spacing 45 on {release_cmd}: {:?}",
+                at(&def, &format!("{copy_l}.start"))
+            );
+        }
     }
 
     // Move and rotate as one via `sketch.transform`.

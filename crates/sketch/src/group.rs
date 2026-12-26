@@ -1781,12 +1781,21 @@ impl Sketch {
         out
     }
 
+    /// Whether a closed Free group's axis length changed since its last capture (so a
+    /// parameterized `PatternSpacing` mismatch on release came from free scaling rather than a
+    /// deferred parameter update). Fixed groups never rescale.
+    fn group_was_rescaled(&self, b: &SketchGroup) -> bool {
+        b.scale == GroupScale::Free && self.axis_length(b).is_none_or(|l| (l - b.length).abs() > 1e-6 * b.length.max(1.0))
+    }
+
     /// Release carried sketch patterns `patterns` when a group ungroups, opens, or removes them:
     /// a pattern whose relations no longer hold where the geometry sits now (for example a
     /// circular pattern whose outside centre stayed behind) is retired cleanly with its relations
-    /// dropped, and a parameter-driven `PatternSpacing` that no longer matches a resized free
-    /// group's spacing is dropped while the pattern itself survives at its new spacing.
-    fn release_patterns(&mut self, patterns: &[GroupPattern]) -> Released {
+    /// dropped. A parameter-driven `PatternSpacing` that no longer matches a resized free group's
+    /// spacing is dropped while the pattern survives at its new spacing; on an unscaled group a
+    /// parameterized mismatch reflects a deferred parameter edit, so the binding is kept and
+    /// applied to the pattern immediately.
+    fn release_patterns(&mut self, patterns: &[GroupPattern], rescaled: bool) -> Released {
         let mut out = Released::default();
         if patterns.is_empty() {
             return out;
@@ -1807,17 +1816,17 @@ impl Sketch {
             } else {
                 out.restored.extend(rels);
             }
-            let spacings: Vec<(String, bool, f64, bool)> = self
+            let spacings: Vec<(String, bool, f64, bool, bool)> = self
                 .constraints
                 .iter()
                 .filter_map(|c| match &c.kind {
                     ConstraintKind::PatternSpacing { pattern, second, value } if *pattern == pat.id => {
-                        Some((c.id.clone(), *second, *value, c.driven))
+                        Some((c.id.clone(), *second, *value, c.driven, c.param.is_some()))
                     }
                     _ => None,
                 })
                 .collect();
-            for (cid, second, value, driven) in spacings {
+            for (cid, second, value, driven, has_param) in spacings {
                 if broken {
                     self.constraints.retain(|c| c.id != cid);
                     out.dropped.push(cid);
@@ -1827,12 +1836,30 @@ impl Sketch {
                     out.restored.push(cid);
                     continue;
                 }
-                let expected = match &pat.kind {
+                let Some(pat_index) = self.patterns.iter().position(|p| p.id == pat.id) else {
+                    self.constraints.retain(|c| c.id != cid);
+                    out.dropped.push(cid);
+                    continue;
+                };
+                let expected = match &self.patterns[pat_index].kind {
                     crate::pattern::SketchPatternKind::Rectangular { spacing, spacing2, .. } => Some(if second { *spacing2 } else { *spacing }),
                     crate::pattern::SketchPatternKind::Circular { .. } => None,
                 };
                 if expected.is_some_and(|s| (value - s).abs() <= crate::solver::CONSISTENT) {
                     out.restored.push(cid);
+                } else if !rescaled && has_param && value.is_finite() && value.abs() <= crate::MAX_COORD {
+                    let mut next_kind = self.patterns[pat_index].kind.clone();
+                    if let crate::pattern::SketchPatternKind::Rectangular { spacing, spacing2, .. } = &mut next_kind {
+                        *if second { spacing2 } else { spacing } = value;
+                    }
+                    let mut candidate = self.clone();
+                    if candidate.update_pattern(pat_index, next_kind).is_ok() {
+                        *self = candidate;
+                        out.restored.push(cid);
+                    } else {
+                        self.constraints.retain(|c| c.id != cid);
+                        out.dropped.push(cid);
+                    }
                 } else {
                     self.constraints.retain(|c| c.id != cid);
                     out.dropped.push(cid);
@@ -1959,6 +1986,7 @@ impl Sketch {
         }
         let has_copies = !self.patterns_of_seed_group(id).is_empty();
         let backup = has_copies.then(|| self.clone());
+        let was_rescaled = self.groups.get(index).is_some_and(|b| self.group_was_rescaled(b));
         self.rescale_held(index);
         let mut group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let old_curves = group.curves.clone();
@@ -2020,7 +2048,7 @@ impl Sketch {
             *slot = group.clone();
         }
         let mut released = self.release(&gone);
-        let pat_released = self.release_patterns(&gone_patterns);
+        let pat_released = self.release_patterns(&gone_patterns, was_rescaled);
         released.restored.extend(pat_released.restored);
         released.dropped.extend(pat_released.dropped);
         if has_copies && let Err(err) = self.sync_patterned_group_copies(id, Some(&old_curves), None) {
@@ -2051,10 +2079,11 @@ impl Sketch {
         if !self.sync_group_sources() {
             return Err(SketchError::Invalid("group pose or size would be out of range".into()));
         }
+        let was_rescaled = self.groups.get(index).is_some_and(|b| self.group_was_rescaled(b));
         self.rescale_held(index);
         let group = self.groups.remove(index);
         let mut released = self.release(&group.held);
-        let pat_released = self.release_patterns(&group.patterns);
+        let pat_released = self.release_patterns(&group.patterns, was_rescaled);
         released.restored.extend(pat_released.restored);
         released.dropped.extend(pat_released.dropped);
         self.prune_patterns();
@@ -2088,6 +2117,7 @@ impl Sketch {
         if !self.sync_group_sources() {
             return Err(SketchError::Invalid("group pose or size would be out of range".into()));
         }
+        let was_rescaled = self.groups.get(index).is_some_and(|b| self.group_was_rescaled(b));
         self.rescale_held(index);
         let b = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let held: HashSet<&str> = b.held.iter().map(String::as_str).collect();
@@ -2099,7 +2129,7 @@ impl Sketch {
         let own: Vec<String> = b.points.iter().map(|(p, _)| p.clone()).collect();
         let axis = self.curve_index(&b.axis);
         let mut released = self.release_onto(&b.held, axis);
-        let pat_released = self.release_patterns(&b.patterns);
+        let pat_released = self.release_patterns(&b.patterns, was_rescaled);
         released.restored.extend(pat_released.restored);
         released.dropped.extend(pat_released.dropped);
         if let Some(slot) = self.groups.get_mut(index) {
@@ -2918,6 +2948,11 @@ impl Sketch {
         let mut dropped = false;
         for id in open {
             if self.close_group_taking(&id, adopt).is_err() {
+                // For a patterned seed group whose new edits cannot propagate, fall back to
+                // closing its pre-open members before ungrouping so its pattern copies survive.
+                if adopt && !self.patterns_of_seed_group(&id).is_empty() && self.close_group_taking(&id, false).is_ok() {
+                    continue;
+                }
                 self.groups.retain(|b| b.id != id);
                 dropped = true;
             }
@@ -3292,11 +3327,12 @@ impl Sketch {
         let mut kept = Vec::with_capacity(self.groups.len());
         let mut shrunk = Vec::with_capacity(self.groups.len());
         let mut loose = Vec::new();
-        let mut loose_patterns = Vec::new();
+        let mut loose_patterns: Vec<(GroupPattern, bool)> = Vec::new();
         for mut b in std::mem::take(&mut self.groups) {
             if !axis_ok(&b.axis) {
+                let rescaled = b.scale == GroupScale::Free;
                 loose.extend(b.held);
-                loose_patterns.extend(b.patterns);
+                loose_patterns.extend(b.patterns.into_iter().map(|gp| (gp, rescaled)));
                 continue;
             }
             let before = (b.curves.len(), b.points.len());
@@ -3368,7 +3404,9 @@ impl Sketch {
         }
         // A group whose axis went is ungrouped: what it held drives again where it holds.
         self.release(&loose);
-        self.release_patterns(&loose_patterns);
+        for (gp, rescaled) in loose_patterns {
+            self.release_patterns(std::slice::from_ref(&gp), rescaled);
+        }
         empty
     }
 

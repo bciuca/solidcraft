@@ -895,13 +895,37 @@ pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch
         if !pat.patterns_groups() || duplicate_pat_ids.contains(pat.id.as_str()) {
             continue;
         }
+        let counts = match &pat.kind {
+            solidcraft_sketch::SketchPatternKind::Circular { count, .. } => (1..=500).contains(count).then_some((*count, 1usize)),
+            solidcraft_sketch::SketchPatternKind::Rectangular { count, count2, .. } => {
+                ((1..=500).contains(count) && (1..=500).contains(count2) && count.checked_mul(*count2).is_some_and(|n| n <= 500))
+                    .then_some((*count, *count2))
+            }
+        };
+        let Some((n1, n2)) = counts else {
+            continue;
+        };
+        if pat.entities.is_empty()
+            || pat.entities.len() > solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS
+            || pat.groups.len() > solidcraft_sketch::CEILING_CURVES
+            || pat.instances.len() >= 500
+            || pat.instances.len() != n1 * n2 - 1
+        {
+            continue;
+        }
         let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut shape_ok = pat.groups.iter().all(|g| valid_id(g) && declared.insert(g.as_str()));
         let mut missing_group = pat.groups.iter().any(|g| !group_ids.contains(g));
         let mut claimed_copies: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut pat_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut slots: std::collections::BTreeSet<[usize; 2]> = std::collections::BTreeSet::new();
         if shape_ok {
             for inst in &pat.instances {
+                let [i, j] = inst.index;
+                if i >= n1 || j >= n2 || (i == 0 && j == 0) || !slots.insert(inst.index) {
+                    shape_ok = false;
+                    break;
+                }
                 let mut mapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for (s, c) in &inst.groups {
                     if !valid_id(s)

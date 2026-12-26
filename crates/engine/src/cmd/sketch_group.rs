@@ -292,6 +292,41 @@ fn close_group(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Close open groups in every model sketch of `doc`, returning `false` without mutating any
+/// sketch if an open patterned seed group fails to close and propagate its copies. Used when
+/// normalizing retained redo snapshots on Finish Sketch so an unpropagatable redo step cannot
+/// be rewritten into a detached seed.
+pub(crate) fn try_close_open_groups(doc: &mut solidcraft_doc::Document) -> bool {
+    let ids: Vec<u64> = doc
+        .features
+        .iter()
+        .filter(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.open_group_now().is_some()))
+        .map(|f| f.id)
+        .collect();
+    if ids.is_empty() {
+        return true;
+    }
+    let mut staged = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Ok(sk) = super::sketch_store::read(doc, id) else { continue };
+        let mut next = sk.clone();
+        if let Some(open) = next.open_group_now()
+            && !next.patterns_of_seed_group(&open.id).is_empty()
+        {
+            let gid = open.id.clone();
+            if next.close_group(&gid).is_err() {
+                return false;
+            }
+        }
+        next.close_open_groups();
+        staged.push((id, next));
+    }
+    for (id, sk) in staged {
+        let _ = super::sketch_store::write(doc, id, sk);
+    }
+    true
+}
+
 /// Close every group open in the design's model sketches, in place (not an undo step of its
 /// own): leaving a sketch closes its open group.
 pub(crate) fn close_open_groups(doc: &mut solidcraft_doc::Document) {
@@ -539,16 +574,23 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
                 }
             }
         }
-        // A sheet dimension or feature placement expression keeps its own expression, which can
-        // name the parameter.
+        // A sheet dimension or any non-sketch document user (other parameters, non-sketch
+        // features, sketch plane placements, rules, joints, canvases, mirrors, welds, BOM
+        // quantities, part numbers, occurrences, or configuration rules/cells) is a free reader.
         let on_a_sheet = doc
             .drawings
             .iter()
             .flat_map(|d| &d.sketches)
             .any(|r| r.sketch.constraints.iter().any(|c| c.param.as_deref().is_some_and(names_param) && !r.sketch.is_held(&c.id)));
-        let feature_placement = doc.features.iter().any(|f| f.kind.placement_exprs().into_iter().any(names_param));
-        let named_elsewhere =
-            on_a_sheet || feature_placement || doc.all_param_exprs().into_iter().any(|(other, e, _)| other != *name && names_param(&e));
+        let sketch_ids: std::collections::HashSet<u64> =
+            doc.features.iter().filter_map(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { .. }).then_some(f.id)).collect();
+        let used_outside_sketch = doc.param_users(name).into_iter().any(|u| match u {
+            solidcraft_doc::ParamUser::Dimension { .. } => false,
+            solidcraft_doc::ParamUser::Feature { feature, input, .. } => !sketch_ids.contains(&feature) || input == "Position" || input == "Axis",
+            solidcraft_doc::ParamUser::Configuration { row, column } => row.is_some() || column.starts_with("rule "),
+            _ => true,
+        });
+        let named_elsewhere = on_a_sheet || used_outside_sketch;
         if let (Some((id, group)), false, false) = (held, free, named_elsewhere) {
             return Err(bad(
                 cmd,

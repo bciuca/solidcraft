@@ -7132,6 +7132,113 @@ fn group_patterns_and_patterned_groups_round_trip_and_reject_hostile_data() {
         (sat_copy_pos.x - 50.0).abs() < 1e-6 && sat_copy_pos.y.abs() < 1e-6,
         "reverse-order consumer must still read updated copy-group member center: {sat_copy_pos:?}"
     );
+
+    // Removing a carried pattern from a 2x-resized Free group via `edit_group` must capture
+    // `was_rescaled` before `rescale_held` so it keeps the scaled spacing (20) and drops the
+    // stale parameterized spacing constraint (10) instead of reverting the pattern to 10.
+    let mut rs = Sketch::new();
+    let a = rs.add_point(v(0.0, 0.0), None).unwrap();
+    let b = rs.add_point(v(5.0, 0.0), None).unwrap();
+    let l1 = rs.add_line_pts(a, b, Some("rl1")).unwrap();
+    let l1_id = rs.curves[l1].id.clone();
+    let pa = rs.add_point(v(0.0, 20.0), None).unwrap();
+    let pb = rs.add_point(v(5.0, 20.0), None).unwrap();
+    let plain = rs.add_line_pts(pa, pb, Some("rplain")).unwrap();
+    let plain_id = rs.curves[plain].id.clone();
+    let rk = SketchPatternKind::Rectangular {
+        dir: Vec2::X,
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::default(),
+        row2: Box::default(),
+    };
+    rs.patterns.push(SketchPattern {
+        id: "rpat".into(),
+        entities: vec![l1_id.clone()],
+        kind: rk.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: Vec::new(),
+    });
+    rs.update_pattern(0, rk).unwrap();
+    let sp_id = rs.add_constraint(ConstraintKind::PatternSpacing { pattern: "rpat".into(), second: false, value: 10.0 }, Some("sp".into())).unwrap();
+    let gmade = rs.make_group(&[l1_id.clone(), plain_id], GroupScale::Free, None, None).unwrap();
+    let rgid = gmade.group.clone();
+    // Double the Free group's size and solve so `sync_group_sources` scales spacing 10 -> 20.
+    let raxis = rs.groups[0].axis.clone();
+    let (ro, rx) = rs.curves[rs.curve_index(&raxis).unwrap()].kind.ends().unwrap();
+    let o_pos = rs.points[ro].pos;
+    let x_pos = rs.points[rx].pos;
+    rs.points[rx].pos = o_pos + (x_pos - o_pos) * 2.0;
+    let rep = solve(&mut rs);
+    assert_eq!(rep.status, SolveStatus::Solved, "{rep:?}");
+    let (_, released) = rs.edit_group(&rgid, None, None, &[], std::slice::from_ref(&l1_id)).unwrap();
+    assert!(released.dropped.contains(&sp_id), "scaled Free group drops incompatible parameterized spacing: {released:?}");
+    assert!(rs.constraints.iter().all(|c| c.id != sp_id));
+    let SketchPatternKind::Rectangular { spacing, .. } = rs.patterns[0].kind else {
+        panic!("expected rectangular pattern");
+    };
+    assert!((spacing - 20.0).abs() < 1e-4, "released pattern must keep scaled spacing 20, not revert to 10: {spacing}");
+
+    // On an unscaled group, if a deferred parameterized PatternSpacing update would exceed
+    // `MAX_COORD` (3 slots * 6e8 -> slot 2 at 1.2e9 > 1e9), releasing must roll back atomically
+    // so the pattern and its copies stay intact at spacing 10 while dropping the invalid spacing.
+    let mut of = Sketch::new();
+    let oa = of.add_point(v(0.0, 0.0), None).unwrap();
+    let ob = of.add_point(v(5.0, 0.0), None).unwrap();
+    let ol1 = of.add_line_pts(oa, ob, Some("ol1")).unwrap();
+    let ol1_id = of.curves[ol1].id.clone();
+    let ok = SketchPatternKind::Rectangular {
+        dir: Vec2::X,
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::default(),
+        row2: Box::default(),
+    };
+    of.patterns.push(SketchPattern {
+        id: "opat".into(),
+        entities: vec![ol1_id.clone()],
+        kind: ok.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: Vec::new(),
+    });
+    of.update_pattern(0, ok).unwrap();
+    let osp_id =
+        of.add_constraint(ConstraintKind::PatternSpacing { pattern: "opat".into(), second: false, value: 10.0 }, Some("osp".into())).unwrap();
+    let ogid = of.make_group(std::slice::from_ref(&ol1_id), GroupScale::Fixed, None, None).unwrap().group;
+    let copy1_pt = of.patterns[0].instances[0].points[0].1.clone();
+    let copy1_before = of.points[of.point_index(&copy1_pt).unwrap()].pos;
+    if let Some(c) = of.constraints.iter_mut().find(|c| c.id == osp_id)
+        && let ConstraintKind::PatternSpacing { value, .. } = &mut c.kind
+    {
+        *value = 600_000_000.0;
+    }
+    let (_, of_rel) = of.ungroup(&ogid).unwrap();
+    assert!(of_rel.dropped.contains(&osp_id), "out-of-range deferred spacing must be dropped: {of_rel:?}");
+    assert_eq!(of.patterns.len(), 1, "pattern must survive failed deferred spacing update");
+    assert_eq!(of.points[of.point_index(&copy1_pt).unwrap()].pos, copy1_before, "copy must not be partially moved on failed update");
+    of.validate_patterns().unwrap();
 }
 
 /// An outline that folds back on itself for a few micrometres (an imported SVG's coast, #22630):

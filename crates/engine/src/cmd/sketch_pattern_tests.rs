@@ -1816,7 +1816,7 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
 
     // Tampered stale pattern naming an unrelated constraint in `instances[0].constraints` must
     // be rejected instead of deleting the unrelated constraint during load repair.
-    let mut tampered_stale = downgraded;
+    let mut tampered_stale = downgraded.clone();
     let unrelated_cid = tampered_stale["features"][0]["sketch"]["constraints"]
         .as_array()
         .unwrap()
@@ -1828,6 +1828,15 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     assert!(
         solidcraft_doc::format::read(&tampered_stale.to_string()).is_err(),
         "stale pattern naming an unrelated or missing instance constraint must be rejected"
+    );
+
+    // Incomplete stale pattern (`count = 2, count2 = 1`, empty `instances`, missing group) must
+    // be left untouched by repair so `validate_patterns` rejects it as incomplete.
+    let mut incomplete_stale = downgraded;
+    incomplete_stale["features"][0]["sketch"]["patterns"][0]["instances"] = json!([]);
+    assert!(
+        solidcraft_doc::format::read(&incomplete_stale.to_string()).is_err(),
+        "incomplete stale pattern must be rejected rather than silently retired"
     );
 
     // Older-build recovery: if an older build opened a group carrying a pattern and saved before
@@ -1926,4 +1935,22 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     assert!(done_sk.open_group_now().is_none());
     assert_eq!(done_sk.groups.len(), 2);
     assert_eq!(done_sk.patterns.len(), 1);
+
+    // Undo an unpropagatable edit inside an open patterned seed and then Finish Sketch: Finish
+    // must drop the unclosable redo step rather than rewriting it into a detached pattern copy.
+    let mut redo_guard = new_sketch();
+    run(&mut redo_guard, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["rg1"]}));
+    let rg = run(&mut redo_guard, "sketch.group.make", json!({"curves": ["rg1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut redo_guard, "sketch.pattern.rectangular", json!({"entities": [&rg], "count": 2, "spacing": 950_000_000.0}));
+    run(&mut redo_guard, "sketch.group.open", json!({"group": &rg}));
+    run(&mut redo_guard, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["rg_far"]}));
+    run(&mut redo_guard, "edit.undo", json!({}));
+    run(&mut redo_guard, "sketch.finish", json!({}));
+    assert!(
+        redo_guard.execute("edit.redo", &json!({})).is_err() || {
+            let sk = redo_guard.doc.sketch(1).unwrap();
+            sk.groups.len() == 2 && sk.patterns.len() == 1
+        },
+        "Redo after Finish must never land on a detached patterned seed group"
+    );
 }

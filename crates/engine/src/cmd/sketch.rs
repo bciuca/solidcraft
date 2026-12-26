@@ -2266,11 +2266,43 @@ fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>
             complete_edit_step(step, marker);
         }
     }
-    for step in &mut s.redo {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+}
+
+/// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
+/// (and further-future model redo steps built on it) whose open patterned seed cannot close
+/// cleanly so Redo can never restore a detached pattern copy.
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+    use std::sync::Arc;
+    let mut poisoned_model = false;
+    let mut keep = vec![true; redo.len()];
+    for i in (0..redo.len()).rev() {
+        if poisoned_model && redo[i].part.is_none() {
+            keep[i] = false;
+            continue;
+        }
+        if redo[i].active_sketch == Some(sketch) {
+            let doc = Arc::make_mut(&mut redo[i].doc);
+            doc.marker = marker.filter(|m| *m < doc.features.len());
+            if !super::sketch_group::try_close_open_groups(doc) {
+                keep[i] = false;
+                if redo[i].part.is_none() {
+                    poisoned_model = true;
+                }
+                continue;
+            }
+            redo[i].active_sketch = None;
+            redo[i].sketching_view = None;
+            redo[i].sketch_restore_marker = None;
+            redo[i].sketch_entry = None;
         }
     }
+    let mut idx = 0;
+    redo.retain(|_| {
+        let ok = keep[idx];
+        idx += 1;
+        ok
+    });
 }
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
@@ -2332,18 +2364,9 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         });
         s.trim_undo_history();
     }
-    // Redo of a step undone while editing must not reopen a finished temporary rollback.
-    for snap in &mut s.redo {
-        if snap.active_sketch == Some(entry.sketch) {
-            let doc = Arc::make_mut(&mut snap.doc);
-            doc.marker = marker.filter(|m| *m < doc.features.len());
-            super::sketch_group::close_open_groups(doc);
-            snap.active_sketch = None;
-            snap.sketching_view = None;
-            snap.sketch_restore_marker = None;
-            snap.sketch_entry = None;
-        }
-    }
+    // Redo of a step undone while editing must not reopen a finished temporary rollback or
+    // normalize an unclosable open patterned seed into a detached pattern.
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
