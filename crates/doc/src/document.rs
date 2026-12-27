@@ -10644,14 +10644,18 @@ impl Document {
     /// so it cannot adopt replacement curves or propagate them to copies on reopening.
     pub fn with_closed_pattern_seeds(&self) -> Result<std::borrow::Cow<'_, Self>> {
         let mut saved = std::borrow::Cow::Borrowed(self);
-        for feature in &self.features {
-            if let FeatureKind::Sketch { sketch, .. } = &feature.kind
-                && let Some(open) = sketch.open_group_now()
+        let model = self.features.iter().filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => Some((f.id, sketch)),
+            _ => None,
+        });
+        let annotations = self.annotations.planes.iter().map(|plane| (plane.id, &plane.sketch));
+        for (id, sketch) in model.chain(annotations) {
+            if let Some(open) = sketch.open_group_now()
                 && !sketch.patterns_of_seed_group(&open.id).is_empty()
             {
                 saved
                     .to_mut()
-                    .sketch_mut(feature.id)?
+                    .sketch_mut(id)?
                     .close_group(&open.id)
                     .map_err(|e| DocError::Invalid(format!("design not saved: cannot close group {}: {e}", open.label())))?;
             }

@@ -3941,6 +3941,28 @@ fn a_dimension_on_a_scaled_texts_point_scales_or_is_let_go() {
     }
 }
 
+#[test]
+fn scaling_a_pattern_copy_requires_its_seed() {
+    for cmd in ["sketch.scale", "sketch.transform"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["seed"]}));
+        run(&mut s, "sketch.group.make", json!({"curves": ["seed"], "name": "Bar"}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": 2, "spacing": 30}));
+        let sk = sketch(&s);
+        let copy = &sk.groups[1].curves[0];
+        let before = s.doc.to_json();
+        let err = s.execute(cmd, &json!({"entities": [copy], "factor": 2})).unwrap_err().to_string();
+        assert!(err.contains("copy in pattern") && err.contains("edit group Bar instead"), "{cmd}: {err}");
+        assert_eq!(s.doc.to_json(), before);
+
+        let picked = if cmd == "sketch.scale" { json!(["seed"]) } else { json!(["seed", copy]) };
+        run(&mut s, cmd, json!({"entities": picked, "factor": 2}));
+        let scaled = sketch(&s);
+        assert_eq!(scaled.groups.len(), 2);
+        assert!(scaled.groups.iter().all(|group| close(group.length, 2.0 * sk.groups[0].length)), "{cmd}");
+    }
+}
+
 /// #14411: Scale takes the driving dimensions of what it scales with it, as Transform does: a
 /// 40 × 20 rectangle filleted r5, scaled 2× about the origin, is 80 × 40 with r10 corners, not a
 /// skewed shape the solver bent to keep the old radius.

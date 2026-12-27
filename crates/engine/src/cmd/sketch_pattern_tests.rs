@@ -2005,6 +2005,79 @@ fn saving_a_replaced_pattern_seed_closes_only_the_saved_copy() {
 }
 
 #[test]
+fn saving_an_annotation_plane_propagates_open_seed_edits() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"ids":["base"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves":["base"]}))["group"].clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":[group],"count":3,"spacing":30}));
+    run(&mut s, "sketch.group.open", json!({"group":group}));
+    run(&mut s, "sketch.circle.center", json!({"center":[5,5],"radius":2,"id":"pin"}));
+
+    let mut annotated = Session::default();
+    let plane = run(&mut annotated, "annotation.plane.add", json!({"on":{"view":"front"}}))["plane"].as_u64().unwrap();
+    *annotated.doc_mut().sketch_mut(plane).unwrap() = s.doc.sketch(1).unwrap().clone();
+    let before = annotated.doc.clone();
+    for bytes in [solidcraft_io::write_design(&annotated.doc).unwrap(), solidcraft_io::write_design_container(&annotated.doc).unwrap()] {
+        let doc = solidcraft_io::read_design(&bytes).unwrap();
+        let sk = doc.sketch(plane).unwrap();
+        assert!(sk.open_group_now().is_none());
+        assert_eq!(sk.groups.len(), 3);
+        for (group, x) in sk.groups.iter().zip([5.0, 35.0, 65.0]) {
+            assert_eq!(group.curves.len(), 2);
+            let center = point(sk, &format!("{}.center", group.curves[1]));
+            assert!((center.x - x).abs() < 1e-6 && (center.y - 5.0).abs() < 1e-6, "{center:?}");
+        }
+    }
+    assert_eq!(annotated.doc, before);
+}
+
+#[test]
+fn recovery_keeps_other_work_when_a_pattern_seed_cannot_close() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"ids":["base"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves":["base"]}))["group"].clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":[group],"count":2,"spacing":950_000_000.0}));
+    let previous = solidcraft_io::write_recovery_container(&s.doc, None).unwrap();
+    run(&mut s, "sketch.group.open", json!({"group":group}));
+    run(&mut s, "sketch.line", json!({"points":[[100_000_000.0,0],[100_000_010.0,0]],"ids":["far"]}));
+    s.doc_mut().name = "New edits".into();
+    assert!(solidcraft_io::write_design_container(&s.doc).is_err());
+    for bytes in [
+        solidcraft_io::write_recovery_container(&s.doc, None).unwrap(),
+        solidcraft_io::write_recovery_container_reusing(&s.doc, None, &previous).unwrap(),
+    ] {
+        let (doc, _) = solidcraft_io::read_recovery_container(&bytes).unwrap();
+        assert_eq!(doc.name, "New edits");
+        let sk = doc.sketch(1).unwrap();
+        assert!(sk.curve_index("far").is_some());
+        assert_eq!(sk.patterns.len(), 1);
+        assert_eq!(sk.groups.len(), 2);
+    }
+    assert!(s.doc.sketch(1).unwrap().open_group_now().is_some());
+}
+
+#[test]
+fn stale_pattern_repair_preserves_invalid_settings_for_validation() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]],"ids":["base"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves":["base"]}))["group"].clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":[group],"count":2,"spacing":30}));
+    s.doc_mut().sketch_mut(1).unwrap().groups.remove(1);
+    let saved = serde_json::to_value(&*s.doc).unwrap();
+    assert!(solidcraft_doc::format::read(&saved.to_string()).is_ok());
+    for setting in ["direction", "row", "expression"] {
+        let mut invalid = saved.clone();
+        let pattern = &mut invalid["features"][0]["sketch"]["patterns"][0];
+        match setting {
+            "direction" => pattern["kind"]["dir"] = json!(Vec2::ZERO),
+            "row" => pattern["kind"]["row"] = json!({"offsets":[0.0]}),
+            _ => pattern["expressions"] = json!({"count":" "}),
+        }
+        assert!(solidcraft_doc::format::read(&invalid.to_string()).is_err(), "{setting}");
+    }
+}
+
+#[test]
 fn stale_group_repair_rejects_two_patterns_claiming_the_same_copy() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["seed"]}));
@@ -2049,4 +2122,32 @@ fn undo_after_another_tool_finishes_a_patterned_seed_keeps_the_copies() {
         assert_eq!(sk.groups.len(), 2);
     }
     assert_eq!(s.doc.sketch(1).unwrap().groups[0].curves, ["original"]);
+}
+
+#[test]
+fn grouped_text_and_pattern_count_change_together() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "tag", "expression": "I", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "copies", "expression": "2", "unit": ""}));
+    let text = run(&mut s, "sketch.text", json!({"at": [0, 0], "text_expression": "tag", "height": 8}));
+    let made = run(&mut s, "sketch.group.make", json!({"curves": [text["curves"][0]], "scale": "fixed"}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [made["group"]], "count": "copies", "spacing": 40}));
+    let old = sketch(&s);
+    assert_eq!(old.groups.len(), 2);
+    // Evaluate both changes at once, without the parameter command's advance resize of the pattern.
+    let mut doc = (*s.doc).clone();
+    doc.change_params_atomic(&[("tag".into(), "II".into()), ("copies".into(), "3".into())]).unwrap();
+    s.model.evaluate(&doc);
+
+    // A later command edits the stored sketch. It must have both the rebuilt outlines and the new copy.
+    let solved = sketch(&s);
+    assert_eq!(solved.groups.len(), 3);
+    assert!(solved.groups.iter().all(|group| group.curves.len() == 2 * old.groups[0].curves.len()));
+    s.model.adopt_solved_sketches(&mut doc);
+    let stored = doc.sketch(s.active_sketch.unwrap()).unwrap();
+    assert_eq!(stored.groups.len(), 3);
+    assert_eq!(stored.patterns, solved.patterns);
+    assert_eq!(stored.groups, solved.groups);
+    stored.validate_groups().unwrap();
+    stored.validate_patterns().unwrap();
 }

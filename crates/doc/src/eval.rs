@@ -6772,6 +6772,28 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         }
         // Rebuild authored copies without storing topology derived from links or offsets.
         let mut updated = stored.clone();
+        if text_changed {
+            // Evaluation refreshes text before resizing patterns. Repeat that order so surviving
+            // copies get the new outlines and new axes receive the same IDs as in the solve.
+            for link in &solved.links {
+                if !matches!(link.source, solidcraft_sketch::LinkSource::Text { .. })
+                    || stored.link(&link.id).is_none_or(|old| old.source == link.source)
+                {
+                    continue;
+                }
+                let Some(outline) = solved.link_curves(&link.id).into_iter().map(|i| solved.curve_link_geom(i)).collect::<Option<Vec<_>>>() else {
+                    return false;
+                };
+                updated.set_link_source(&link.id, link.source.clone());
+                if updated.update_link(&link.id, &outline).is_err() {
+                    return false;
+                }
+            }
+            // Check the text-only step against the original before changing the copy set.
+            if !stored.clone().adopt_texts(&updated) {
+                return false;
+            }
+        }
         for pattern in &solved.patterns {
             let Some(index) = updated.patterns.iter().position(|p| p.id == pattern.id) else { return false };
             if updated.update_pattern(index, pattern.kind.clone()).is_err() {

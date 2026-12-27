@@ -468,7 +468,14 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let saved = if matches!(contents, ContainerContents::AsIs) { std::borrow::Cow::Borrowed(doc) } else { doc.with_closed_pattern_seeds()? };
+    let saved = match contents {
+        ContainerContents::AsIs => std::borrow::Cow::Borrowed(doc),
+        // A temporary edit that cannot propagate must not block a checkpoint of the rest of
+        // the design. Keep the original curves in that case. Recovery uses the usual reader,
+        // which closes the recorded members and leaves new geometry outside the group.
+        ContainerContents::Recovery(_) => doc.with_closed_pattern_seeds().unwrap_or(std::borrow::Cow::Borrowed(doc)),
+        ContainerContents::Design | ContainerContents::Signed(_) => doc.with_closed_pattern_seeds()?,
+    };
     // Caches built for the open edit may still show the old copies.
     let (preview, geometry, thumbnail) = match &saved {
         std::borrow::Cow::Borrowed(_) => (preview, geometry, thumbnail),

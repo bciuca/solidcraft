@@ -870,107 +870,31 @@ pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch
     if sketch.patterns.is_empty() && sketch.groups.iter().all(|b| b.patterns.is_empty()) {
         return Vec::new();
     }
-    let group_ids: std::collections::HashSet<String> = sketch.groups.iter().map(|g| g.id.clone()).collect();
-    let curve_ids: std::collections::HashSet<&str> = sketch.curves.iter().map(|c| c.id.as_str()).collect();
-    let point_ids: std::collections::HashSet<&str> = sketch.points.iter().map(|p| p.id.as_str()).collect();
-    let pattern_constraint_ids: std::collections::HashSet<&str> = sketch
-        .constraints
+    let groups: std::collections::HashSet<_> = sketch.groups.iter().map(|g| g.id.as_str()).collect();
+    let stale_ids: Vec<_> = sketch
+        .patterns
         .iter()
-        .filter(|c| {
-            matches!(c.kind, solidcraft_sketch::ConstraintKind::PatternPoint { .. } | solidcraft_sketch::ConstraintKind::PatternRadius { .. })
+        .filter(|pat| {
+            pat.groups.iter().any(|g| !groups.contains(g.as_str()))
+                || pat.instances.iter().flat_map(|i| &i.groups).any(|(_, copy)| !groups.contains(copy.as_str()))
         })
-        .map(|c| c.id.as_str())
+        .map(|pat| pat.id.clone())
         .collect();
-    let valid_id = |id: &str| !id.is_empty() && id.len() <= 512;
-    // Retiring a pattern erases its claims. Check ownership across the whole sketch first
-    // so even a missing copy claimed twice reaches normal validation unchanged.
-    let mut seen_pat_ids = std::collections::HashSet::new();
-    let mut claimed_copies = std::collections::HashSet::new();
-    for pat in &sketch.patterns {
-        if !valid_id(&pat.id) || !seen_pat_ids.insert(pat.id.as_str()) {
+    let mut notes = Vec::new();
+    if !stale_ids.is_empty() {
+        // Retiring a pattern erases its settings and ownership claims. Check them with
+        // the regular validator before removing any evidence of a malformed record.
+        if sketch.validate_patterns_before_group_repair().is_err() {
             return Vec::new();
         }
-        for (_, copy) in pat.instances.iter().flat_map(|inst| &inst.groups) {
-            if !claimed_copies.insert(copy.as_str()) {
-                return Vec::new();
-            }
-        }
-    }
-    let mut stale_ids: Vec<String> = Vec::new();
-    let mut claimed_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for pat in &sketch.patterns {
-        if !pat.patterns_groups() {
-            continue;
-        }
-        let counts = match &pat.kind {
-            solidcraft_sketch::SketchPatternKind::Circular { count, .. } => (1..=500).contains(count).then_some((*count, 1usize)),
-            solidcraft_sketch::SketchPatternKind::Rectangular { count, count2, .. } => {
-                ((1..=500).contains(count) && (1..=500).contains(count2) && count.checked_mul(*count2).is_some_and(|n| n <= 500))
-                    .then_some((*count, *count2))
-            }
-        };
-        let Some((n1, n2)) = counts else {
-            continue;
-        };
-        if pat.entities.is_empty()
-            || pat.entities.len() > solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS
-            || pat.groups.len() > solidcraft_sketch::CEILING_CURVES
-            || pat.instances.len() >= 500
-            || pat.instances.len() != n1 * n2 - 1
-        {
-            continue;
-        }
-        let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut shape_ok = pat.groups.iter().all(|g| valid_id(g) && declared.insert(g.as_str()));
-        let mut missing_group = pat.groups.iter().any(|g| !group_ids.contains(g));
-        let mut pat_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut slots: std::collections::BTreeSet<[usize; 2]> = std::collections::BTreeSet::new();
-        if shape_ok {
-            for inst in &pat.instances {
-                let [i, j] = inst.index;
-                if i >= n1 || j >= n2 || (i == 0 && j == 0) || !slots.insert(inst.index) {
-                    shape_ok = false;
-                    break;
-                }
-                let mut mapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                for (s, c) in &inst.groups {
-                    if !valid_id(s) || !valid_id(c) || s == c || !declared.contains(s.as_str()) || !mapped.insert(s.as_str()) {
-                        shape_ok = false;
-                        break;
-                    }
-                    if !group_ids.contains(s) || !group_ids.contains(c) {
-                        missing_group = true;
-                    }
-                }
-                if !shape_ok
-                    || mapped.len() != declared.len()
-                    || !inst.curves.iter().all(|id| valid_id(id) && curve_ids.contains(id.as_str()))
-                    || !inst.points.iter().all(|(p, q)| valid_id(p) && valid_id(q) && point_ids.contains(q.as_str()))
-                    || !inst.constraints.iter().all(|cid| {
-                        valid_id(cid)
-                            && pattern_constraint_ids.contains(cid.as_str())
-                            && !claimed_cids.contains(cid.as_str())
-                            && pat_cids.insert(cid.as_str())
-                    })
-                {
-                    shape_ok = false;
-                    break;
-                }
-            }
-        }
-        if shape_ok && missing_group {
-            claimed_cids.extend(pat_cids);
-            stale_ids.push(pat.id.clone());
-        }
-    }
-    let mut notes: Vec<String> = Vec::new();
-    if !stale_ids.is_empty() {
-        let stale_set: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
-        let mut drop_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let stale_set: std::collections::HashSet<_> = stale_ids.iter().collect();
+        let mut drop_cids = std::collections::HashSet::new();
         for pat in &sketch.patterns {
             if stale_set.contains(&pat.id) {
-                for inst in &pat.instances {
-                    drop_cids.extend(inst.constraints.iter().cloned());
+                for cid in pat.instances.iter().flat_map(|inst| &inst.constraints) {
+                    if !drop_cids.insert(cid.clone()) {
+                        return Vec::new();
+                    }
                 }
             }
         }

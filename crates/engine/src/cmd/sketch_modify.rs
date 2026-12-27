@@ -7679,6 +7679,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
+        check_group_scale(sk, &groups, k, cmd)?;
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let (mut ellipses, mut centres) = (Vec::new(), Vec::new());
@@ -7721,6 +7722,32 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     s.doc_mut().prune_model_params();
     reply(cmd, TransformResult { curves: out, released, sketch: info, param_warnings: Vec::new() })
+}
+
+/// A copy follows its seed when scaled. If a copy is itself patterned, only the original
+/// seed needs to be selected for the entire chain to follow.
+fn check_group_scale(sk: &Sketch, groups: &[String], factor: f64, cmd: &str) -> Result<()> {
+    if factor == 1.0 || groups.is_empty() || sk.patterns.is_empty() {
+        return Ok(());
+    }
+    let mut owners = std::collections::HashMap::new();
+    for pattern in &sk.patterns {
+        for (seed, copy) in pattern.instances.iter().flat_map(|i| &i.groups) {
+            owners.insert(copy.as_str(), (seed.as_str(), pattern.id.as_str()));
+        }
+    }
+    for id in groups {
+        let Some(&(mut seed, pattern)) = owners.get(id.as_str()) else { continue };
+        for _ in 0..owners.len() {
+            let Some(&(parent, _)) = owners.get(seed) else { break };
+            seed = parent;
+        }
+        if !groups.iter().any(|g| g == seed) {
+            let label = sk.groups.iter().find(|g| g.id == seed).map(|g| g.label()).unwrap_or(seed);
+            return Err(bad(cmd, format!("group {id} is a copy in pattern {pattern}: edit group {label} instead")));
+        }
+    }
+    Ok(())
 }
 
 /// A different width and height cannot keep a group's captured shape or a driving dimension
@@ -8026,6 +8053,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
+        check_group_scale(sk, &groups, k, cmd)?;
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
         // away from it, else the solve bends the profile back toward it (#16611).

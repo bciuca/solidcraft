@@ -6465,6 +6465,41 @@ fn a_group_of_a_circular_pattern_carries_loose_center_and_spares_origin() {
     }
 }
 
+#[test]
+fn patterned_groups_share_their_copied_axis_endpoint() {
+    let mut sk = Sketch::new();
+    let joint = sk.add_point(v(5.0, 5.0), None).unwrap();
+    let mut entities = Vec::new();
+    let mut groups = Vec::new();
+    for end in [v(15.0, 5.0), v(5.0, 15.0)] {
+        let tip = sk.add_point(end, None).unwrap();
+        let axis = sk.add_line_pts(joint, tip, None).unwrap();
+        let axis_id = sk.curves[axis].id.clone();
+        let member = sk.add_circle(end, 1.0, None, None).unwrap();
+        let curve = sk.curves[member].id.clone();
+        groups.push(sk.make_group_on(std::slice::from_ref(&curve), &axis_id, GroupScale::Fixed, None).unwrap().group);
+        entities.push(curve);
+    }
+    sk.validate_groups().unwrap();
+    let kind = SketchPatternKind::Circular { center: "origin".into(), count: 2, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: "pat".into(),
+        entities,
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups,
+    });
+    sk.update_pattern(0, kind).unwrap();
+    let copy_origin = |group: &SketchGroup| sk.curves[sk.curve_index(&group.axis).unwrap()].kind.ends().unwrap().0;
+    assert_eq!(copy_origin(&sk.groups[2]), copy_origin(&sk.groups[3]));
+    let instance = &sk.patterns[0].instances[0];
+    assert_eq!(instance.points.iter().filter(|(seed, _)| *seed == sk.points[joint].id).count(), 1);
+    assert_eq!(instance.constraints.len(), 3, "one relation per distinct axis endpoint");
+    sk.validate_patterns().unwrap();
+}
+
 /// Patterning closed sketch groups (#38115): rectangular and circular group patterns keep exact
 /// DOF and zero redundancy, propagate Free scaling to copy groups, sync open/edit/close edits on
 /// the seed group to every copy group, and compose cleanly with a pattern carried inside the group.

@@ -557,16 +557,23 @@ impl Sketch {
                 self.point(seed_o).ok_or_else(|| SketchError::Invalid("missing group origin".into()))?,
                 self.point(seed_x).ok_or_else(|| SketchError::Invalid("missing group axis end".into()))?,
             );
-            let copy_o = self.add_point(transform(pos_o), None)?;
-            let copy_x = self.add_point(transform(pos_x), None)?;
+            // Two existing axes can share an endpoint. Keep that joint and its relation unique.
+            let mut copy_endpoint = |p, pos| match point_map.get(&p) {
+                Some(&q) => Ok(q),
+                None => self.add_point(transform(pos), None),
+            };
+            let copy_o = copy_endpoint(seed_o, pos_o)?;
+            let copy_x = copy_endpoint(seed_x, pos_x)?;
             let copy_axis_idx = self.add_curve(CurveKind::Line { a: copy_o, b: copy_x }, None)?;
             if let Some(axis_curve) = self.curves.get_mut(copy_axis_idx) {
                 axis_curve.construction = true;
             }
             let copy_axis_id = self.curves.get(copy_axis_idx).map(|c| c.id.clone()).unwrap_or_default();
             for (p, q) in [(seed_o, copy_o), (seed_x, copy_x)] {
+                if !group_placed_points.insert(q) {
+                    continue;
+                }
                 point_map.insert(p, q);
-                group_placed_points.insert(q);
                 if let (Some(pid), Some(qid)) = (self.points.get(p).map(|x| x.id.clone()), self.points.get(q).map(|x| x.id.clone())) {
                     instance_points.push((pid, qid));
                 }
@@ -1227,6 +1234,17 @@ impl Sketch {
     }
 
     pub fn validate_patterns(&self) -> Result<(), SketchError> {
+        self.validate_pattern_records(false)
+    }
+
+    /// Check a file before retiring patterns whose groups were removed by an older build.
+    /// Only missing groups and their absent seed axis points may be stale. The repaired
+    /// sketch must still pass `validate_patterns` before use.
+    pub fn validate_patterns_before_group_repair(&self) -> Result<(), SketchError> {
+        self.validate_pattern_records(true)
+    }
+
+    fn validate_pattern_records(&self, repairing: bool) -> Result<(), SketchError> {
         if self.patterns.len() > crate::CEILING_CONSTRAINTS {
             return Err(SketchError::TooLarge);
         }
@@ -1292,8 +1310,10 @@ impl Sketch {
                 return Err(SketchError::Invalid("invalid sketch pattern".into()));
             }
             let mut seed_groups_seen = std::collections::HashSet::new();
+            let mut missing_seed = false;
             for gid in &pattern.groups {
-                if gid.is_empty() || gid.len() > 512 || !seed_groups_seen.insert(gid.as_str()) || !groups_by_id.contains_key(gid.as_str()) {
+                missing_seed |= !groups_by_id.contains_key(gid.as_str());
+                if gid.is_empty() || gid.len() > 512 || !seed_groups_seen.insert(gid.as_str()) || (missing_seed && !repairing) {
                     return Err(SketchError::Invalid("invalid sketch pattern group".into()));
                 }
             }
@@ -1349,6 +1369,7 @@ impl Sketch {
                             || !valid_id(q)
                             || !points.contains(q.as_str())
                             || (!points.contains(p.as_str())
+                                && !missing_seed
                                 && !(seed_open && !open_group_outside_pts.contains(p.as_str()) && !open_group_axis_pts.contains(p.as_str())))
                     })
                     || instance.constraints.iter().any(|id| !valid_id(id) || !relations.contains(id.as_str()))
@@ -1363,10 +1384,11 @@ impl Sketch {
                     if !pattern.groups.iter().any(|g| g == seed_g) || !mapped_seeds.insert(seed_g.as_str()) {
                         return Err(SketchError::Invalid("sketch pattern instance group does not match declared seed groups".into()));
                     }
-                    let (Some(_), Some(copy)) = (groups_by_id.get(seed_g.as_str()), groups_by_id.get(copy_g.as_str())) else {
+                    let copy = groups_by_id.get(copy_g.as_str());
+                    if copy.is_none() && !repairing {
                         return Err(SketchError::Invalid("unknown group in sketch pattern instance".into()));
-                    };
-                    if copy.is_open() || !claimed_copy_groups.insert(copy_g.as_str()) {
+                    }
+                    if copy.is_some_and(|group| group.is_open()) || !claimed_copy_groups.insert(copy_g.as_str()) {
                         return Err(SketchError::Invalid("invalid copy group in sketch pattern instance".into()));
                     }
                     copy_edges.entry(seed_g.as_str()).or_default().push(copy_g.as_str());
@@ -1420,6 +1442,9 @@ impl Sketch {
                         instance.points.iter().map(|(s, c)| (s.as_str(), c.as_str())).collect();
                     for (seed_g, copy_g) in &instance.groups {
                         let (Some(seed), Some(copy)) = (groups_by_id.get(seed_g.as_str()), groups_by_id.get(copy_g.as_str())) else {
+                            if repairing {
+                                continue;
+                            }
                             return Err(SketchError::Invalid("unknown group in sketch pattern instance".into()));
                         };
                         if !copy.curves.iter().all(|cid| inst_curves.contains(cid.as_str())) {
