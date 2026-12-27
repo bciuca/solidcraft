@@ -6114,6 +6114,14 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
     assert!(sk.validate_groups().is_ok());
     assert!(sk.validate_patterns().is_ok());
 
+    // Range checks use millimetres even when a captured length uses another unit.
+    let mut measured = sk.clone();
+    measured.groups[0].patterns[0].extent = Some("1000000000 um".into());
+    measured.scale_group_lengths(std::slice::from_ref(&made.group), 2.0).unwrap();
+    assert_eq!(measured.groups[0].patterns[0].extent.as_deref(), Some("2000000000 um"));
+    measured.groups[0].patterns[0].extent = Some("1000000 m".into());
+    assert!(measured.scale_group_lengths(std::slice::from_ref(&made.group), 2.0).is_err());
+
     let (_, rep_parity) = same_as_kept_in(&sk);
     assert!(rep_parity.ok() && rep_parity.dof == 3 && rep_parity.redundant.is_empty(), "{rep_parity:?}");
     let rep = solve(&mut sk);
@@ -6534,11 +6542,17 @@ fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
         expressions: Default::default(),
         groups: vec![seed_gid.clone()],
     });
+    sk.points[o].construction = true;
     sk.update_pattern(0, rect_kind).unwrap();
     assert_eq!(sk.groups.len(), 3);
     assert_eq!(sk.patterns[0].instances.len(), 2);
     assert!(sk.validate_groups().is_ok());
     assert!(sk.validate_patterns().is_ok());
+
+    for instance in &sk.patterns[0].instances {
+        let copy = sk.point_index(&instance.points[0].1).unwrap();
+        assert!(sk.points[copy].construction);
+    }
 
     let (_, rep) = same_as_kept_in(&sk);
     assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
@@ -6575,6 +6589,8 @@ fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
     sk.remove_curves(&[c_idx]);
     let diag = sk.add_line(v(15.0, 10.0), v(45.0, 20.0), None, None, None).unwrap();
     let diag_id = sk.curves[diag].id.clone();
+    let guide = sk.add_point(v(12.0, 4.0), None).unwrap();
+    sk.points[guide].construction = true;
     let closed = sk.close_group(&seed_gid).unwrap();
     assert!(closed.made.is_some());
     assert!(closed.added.contains(&diag_id));
@@ -6586,6 +6602,8 @@ fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
     assert!(seed_grp.radii.is_empty());
     for (k, inst) in sk.patterns[0].instances.iter().enumerate() {
         let copy_grp = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        let copied_guide = sk.point_index(&copy_grp.loose[0]).unwrap();
+        assert!(sk.points[copied_guide].construction);
         assert_eq!(copy_grp.curves.len(), 5, "copy {k} curve count matches edited seed");
         assert!(copy_grp.radii.is_empty(), "deleted circle removed from copy {k}");
         assert_eq!(&copy_grp.curves[..4], old_copy_lines[k].as_slice(), "surviving copy curve ids preserved");

@@ -2129,11 +2129,13 @@ fn grouped_text_and_pattern_count_change_together() {
     let mut s = new_sketch();
     run(&mut s, "parameters.add", json!({"name": "tag", "expression": "I", "unit": "text"}));
     run(&mut s, "parameters.add", json!({"name": "copies", "expression": "2", "unit": ""}));
+    run(&mut s, "sketch.circle.center", json!({"center":[-5,5],"radius":2,"id":"pin"}));
     let text = run(&mut s, "sketch.text", json!({"at": [0, 0], "text_expression": "tag", "height": 8}));
-    let made = run(&mut s, "sketch.group.make", json!({"curves": [text["curves"][0]], "scale": "fixed"}));
+    let made = run(&mut s, "sketch.group.make", json!({"curves": ["pin", text["curves"][0]], "scale": "fixed"}));
     run(&mut s, "sketch.pattern.rectangular", json!({"entities": [made["group"]], "count": "copies", "spacing": 40}));
     let old = sketch(&s);
     assert_eq!(old.groups.len(), 2);
+    let pin_copy = &old.groups[1].radii[0].0;
     // Evaluate both changes at once, without the parameter command's advance resize of the pattern.
     let mut doc = (*s.doc).clone();
     doc.change_params_atomic(&[("tag".into(), "II".into()), ("copies".into(), "3".into())]).unwrap();
@@ -2142,10 +2144,12 @@ fn grouped_text_and_pattern_count_change_together() {
     // A later command edits the stored sketch. It must have both the rebuilt outlines and the new copy.
     let solved = sketch(&s);
     assert_eq!(solved.groups.len(), 3);
-    assert!(solved.groups.iter().all(|group| group.curves.len() == 2 * old.groups[0].curves.len()));
+    let outline_curves = old.groups[0].curves.len() - 1;
+    assert!(solved.groups.iter().all(|group| group.curves.len() == 1 + 2 * outline_curves));
     s.model.adopt_solved_sketches(&mut doc);
     let stored = doc.sketch(s.active_sketch.unwrap()).unwrap();
     assert_eq!(stored.groups.len(), 3);
+    assert!(stored.groups[1].curves.contains(pin_copy), "the unchanged circle keeps its copy ID");
     assert_eq!(stored.patterns, solved.patterns);
     assert_eq!(stored.groups, solved.groups);
     stored.validate_groups().unwrap();

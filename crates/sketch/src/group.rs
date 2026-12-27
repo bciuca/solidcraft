@@ -369,10 +369,19 @@ fn scale_length_expr(expr: &str, factor: f64) -> Option<String> {
         if extra.is_none()
             && let Ok(val) = first.parse::<f64>()
         {
-            let unit_ok = rest.is_none_or(|u| matches!(u, "mm" | "cm" | "m" | "in" | "ft" | "um" | "µm"));
-            if unit_ok {
+            // Keep the author's unit in the expression, but check the physical length in mm.
+            let mm = match rest {
+                None | Some("mm") => Some(1.0),
+                Some("cm") => Some(10.0),
+                Some("m") => Some(1000.0),
+                Some("in") => Some(25.4),
+                Some("ft") => Some(304.8),
+                Some("um" | "µm") => Some(0.001),
+                _ => None,
+            };
+            if let Some(mm) = mm {
                 let raw = val * factor;
-                if !(raw.is_finite() && raw.abs() <= crate::MAX_COORD) {
+                if !(raw.is_finite() && raw.abs() * mm <= crate::MAX_COORD) {
                     return None;
                 }
                 let scaled = if raw.abs() < 1e6 {
@@ -2654,6 +2663,14 @@ impl Sketch {
                         .iter()
                         .filter_map(|(sid, cid)| Some((*pt_index_by_id.get(sid.as_str())?, *pt_index_by_id.get(cid.as_str())?)))
                         .collect();
+
+                    // Include reused points and shared axis endpoints when a seed is recaptured.
+                    for (&seed, &copy) in &seed_to_copy_pi {
+                        let construction = self.points.get(seed).is_some_and(|p| p.construction);
+                        if let Some(p) = self.points.get_mut(copy) {
+                            p.construction = construction;
+                        }
+                    }
 
                     // Map every seed curve (reusing surviving copy curve ids in place).
                     let mut curve_id_map: HashMap<String, String> = HashMap::new();

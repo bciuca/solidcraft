@@ -512,6 +512,17 @@ impl Sketch {
         Ok(())
     }
 
+    /// Pattern points follow the seed through their own relations, but keep its construction
+    /// flag so features that consume sketch points skip the same points in every instance.
+    fn add_pattern_point(&mut self, seed: usize, position: Vec2) -> Result<usize, SketchError> {
+        let construction = self.points.get(seed).is_some_and(|p| p.construction);
+        let index = self.add_point(position, None)?;
+        if let Some(point) = self.points.get_mut(index) {
+            point.construction = construction;
+        }
+        Ok(index)
+    }
+
     /// Create one pattern instance that copies closed seed groups (plus any plain sibling entities
     /// in `entity_ids`): each seed group gets a copy group tied only through its two axis points so
     /// all member points and radii stay eligible for `carried::carry` and exact DOF.
@@ -560,7 +571,7 @@ impl Sketch {
             // Two existing axes can share an endpoint. Keep that joint and its relation unique.
             let mut copy_endpoint = |p, pos| match point_map.get(&p) {
                 Some(&q) => Ok(q),
-                None => self.add_point(transform(pos), None),
+                None => self.add_pattern_point(p, transform(pos)),
             };
             let copy_o = copy_endpoint(seed_o, pos_o)?;
             let copy_x = copy_endpoint(seed_x, pos_x)?;
@@ -607,7 +618,7 @@ impl Sketch {
                     Some(existing) => existing,
                     None => {
                         let pos = self.point(p).ok_or_else(|| SketchError::Invalid("missing seed point".into()))?;
-                        let n = self.add_point(transform(pos), None)?;
+                        let n = self.add_pattern_point(p, transform(pos))?;
                         point_map.insert(p, n);
                         if let (Some(pid), Some(qid)) = (self.points.get(p).map(|x| x.id.clone()), self.points.get(n).map(|x| x.id.clone())) {
                             instance_points.push((pid, qid));
@@ -736,7 +747,7 @@ impl Sketch {
                     Some(existing) => existing,
                     None => {
                         let pos = self.point(p).ok_or_else(|| SketchError::Invalid("missing seed point".into()))?;
-                        let n = self.add_point(transform(pos), None)?;
+                        let n = self.add_pattern_point(p, transform(pos))?;
                         point_map.insert(p, n);
                         if let (Some(pid), Some(qid)) = (self.points.get(p).map(|x| x.id.clone()), self.points.get(n).map(|x| x.id.clone())) {
                             instance_points.push((pid, qid));
@@ -1536,7 +1547,7 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
     let mut map: Vec<(usize, usize)> = Vec::new();
     for q in &pts {
         let pos = sk.point(*q).unwrap_or_default();
-        let n = sk.add_point(f(pos), None)?;
+        let n = sk.add_pattern_point(*q, f(pos))?;
         map.push((*q, n));
     }
     let m = |q: usize| map.iter().find(|x| x.0 == q).map(|x| x.1).unwrap_or(q);
