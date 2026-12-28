@@ -5712,6 +5712,28 @@ fn fillet_a_line_and_an_arc() {
 }
 
 #[test]
+fn fillet_refuses_to_shorten_either_side_of_a_line_arc_equal() {
+    for on_arc in [true, false] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [30, 0], "start": "l1.end", "end": [30, -10]}));
+        if on_arc {
+            run(&mut s, "sketch.line", json!({"points": [[0, 15], [16, 15]], "infer": false}));
+            run(&mut s, "sketch.constraint.equal", json!({"a": "l2", "b": "a1"}));
+        } else {
+            run(&mut s, "sketch.arc.center_point", json!({"center": [60, 0], "start": [73, 0], "end": [60, 13]}));
+            run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "a2"}));
+        }
+        let before = sketch(&s);
+        for corner in [json!({"point": "l1.end", "radius": 2}), json!({"a": "a1", "b": "l1", "radius": 2})] {
+            let e = s.execute("sketch.fillet", &corner).unwrap_err().to_string();
+            assert!(e.contains("measures how far"), "{e}");
+            assert_eq!(sketch(&s), before);
+        }
+    }
+}
+
+#[test]
 fn fillet_a_line_and_an_arc_drawn_to_meet_at_a_point() {
     // #1208: the arc starts at the line's end by coordinates, so the corner is two points held
     // together by a Coincident constraint. By point and by naming the two curves.

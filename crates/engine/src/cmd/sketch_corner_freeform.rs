@@ -96,7 +96,7 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     }
     refuse_kept_corner(sk, q, [ca, cb], cmd)?;
     refuse_line_relations(sk, [ca, cb], cmd)?;
-    refuse_arc_extent(sk, [ca, cb], cmd)?;
+    refuse_measured_extent(sk, [ca, cb], cmd)?;
     let Some(pc) = sk.point(q) else { return Ok(None) };
     let side = |c: usize| Side::new(sk, c, q).ok_or_else(|| bad(cmd, format!("`{}` has no shape", id_of(sk, c))));
     let (sa, sb) = (side(ca)?, side(cb)?);
@@ -152,7 +152,7 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
     }
     refuse_kept_corner(sk, q, [ca, cb], cmd)?;
     refuse_line_relations(sk, [ca, cb], cmd)?;
-    refuse_arc_extent(sk, [ca, cb], cmd)?;
+    refuse_measured_extent(sk, [ca, cb], cmd)?;
     let Some(pc) = sk.point(q) else { return Ok(None) };
     let side = |c: usize| Side::new(sk, c, q).ok_or_else(|| bad(cmd, format!("`{}` has no shape", id_of(sk, c))));
     let (sa, sb) = (side(ca)?, side(cb)?);
@@ -303,19 +303,15 @@ fn refuse_side(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// An arc side is cut short on its own circle, so what holds its circle (its radius, centre, a
-/// tangency, a point on it) still holds; a dimension or relation of how far it runs (its length,
-/// its sweep, its midpoint, a point a fraction along it, a slot's overall length) would measure the shorter arc.
-fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
+/// Cutting back either side of a line–arc Equal would resize its partner. A chamfer also
+/// refuses measures of how far an arc runs, but keeps what holds its circle (radius, centre,
+/// tangency or a point on it).
+pub(super) fn refuse_measured_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
     for c in sides {
-        if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Arc { .. })) {
-            continue;
-        }
+        let chamfer_arc = cmd.starts_with("sketch.chamfer") && matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Arc { .. }));
         let measures = |k: &ConstraintKind| match *k {
-            ConstraintKind::EqualLineArc { b, .. } => b == c,
-            // A fillet can resize a separate line through Equal. Keep its existing handling
-            // of the arc's own dimensions and points, which only chamfer refuses here.
-            _ if cmd == "sketch.fillet" => false,
+            ConstraintKind::EqualLineArc { a, b } => a == c || b == c,
+            _ if !chamfer_arc => false,
             ConstraintKind::ArcLength { c: x, .. } | ConstraintKind::ArcSweep { c: x, .. } | ConstraintKind::PointAlong { c: x, .. } => x == c,
             ConstraintKind::Length { l, .. } | ConstraintKind::Midpoint { l, .. } => l == c,
             ConstraintKind::SlotOverallLength { a, b, .. } => a == c || b == c,

@@ -4953,6 +4953,7 @@ fn round_corner(sk: &mut Sketch, p: &Value, r: f64, opened: Option<usize>, cmd: 
         let Some(q) = [a0, a1].into_iter().find(|x| *x == b0 || *x == b1) else { return Ok(None) };
         (a, b, q)
     };
+    super::sketch_corner_freeform::refuse_measured_extent(sk, [ca, cb], cmd)?;
     let (Some(sa), Some(sb), Some(pc)) = (sk.shape(ca), sk.shape(cb), sk.point(q)) else { return Ok(None) };
     let offsets = |sh: &Shape| -> Vec<Shape> {
         match *sh {
